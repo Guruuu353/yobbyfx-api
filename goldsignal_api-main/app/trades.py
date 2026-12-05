@@ -20,8 +20,121 @@ def _fmt(p: float) -> str:
     return f"{p:.5f}" if abs(p) < 20 else f"{p:.2f}"
 
 
+# ------------------------------------------------------------------------------------------ smart exits (v13)
+# The classic rule (stop to entry at +1R) turned many trades that had been in profit into 0R scratches, and every
+# stop-out still cost the full -1R. The smart ladder replaces it, everything measured in R of the ORIGINAL risk so
+# it means the same on any timeframe, live, in the MT5 manager and in the backtest:
+#   peak >= arm_r     -> stop up to arm_lock (-0.3R): a trade that already showed +1R can no longer lose a full R,
+#                        and the stop sits 1.3R behind the peak - far looser than a break-even stop
+#   peak >= be_r      -> stop to be_lock (+0.2R, pays the spread): protected, still 1.3R+ of room
+#   peak >= trail_start -> trail: peak - max(gap_min, giveback*peak); the gap grows with the trade so winners get room
+# Close-based exits (decided on a candle CLOSE, so a stop-hunt wick alone never triggers them):
+#   fail   - the trade never worked (peak < 0.5R) and a candle closed fail_r against us -> leave at that close
+#   stale  - stale_h hours in and it never reached stale_peak R -> the setup is dead, free the capital
+SMART_DEFAULT = {"mode": "smart", "arm_r": 1.0, "arm_lock": -0.3, "be_r": 1.5, "be_lock": 0.2, "trail_start": 2.0,
+                 "gap_min": 1.0, "giveback": 0.4, "early_exit": False, "fail_r": 0.7, "stale_h": 8.0, "stale_peak": 0.4}
+CLASSIC = {"mode": "classic"}
+
+
+def mgmt_of(prefs: dict | None) -> dict:
+    """Validated management dict from user prefs ({'mode': 'smart'|'classic', ...overrides})."""
+    p = prefs or {}
+    if p.get("mode") == "classic":
+        return dict(CLASSIC)
+    out = dict(SMART_DEFAULT)
+    for k, (lo, hi) in {"arm_r": (0.3, 3), "arm_lock": (-0.9, 0.5), "be_r": (0.5, 5), "be_lock": (-0.5, 2), "trail_start": (1, 10),
+                        "gap_min": (0.3, 5), "giveback": (0.1, 0.9), "fail_r": (0.3, 0.95), "stale_h": (1, 72), "stale_peak": (0, 1.5)}.items():
+        if k in p:
+            try:
+                out[k] = max(lo, min(hi, float(p[k])))
+            except (TypeError, ValueError):
+                pass
+    if "early_exit" in p:
+        out["early_exit"] = bool(p["early_exit"])
+    return out
+
+
+def ladder_stop_r(peak_r: float, m: dict) -> float | None:
+    """Where the stop should sit (in R from entry, -1 = original stop) once the trade has reached `peak_r`. None = no change yet."""
+    lock = None
+    if peak_r >= m["arm_r"]:
+        lock = m["arm_lock"]
+    if peak_r >= m["be_r"]:
+        lock = m["be_lock"]
+    if peak_r >= m["trail_start"]:
+        tr = peak_r - max(m["gap_min"], m["giveback"] * peak_r)
+        lock = tr if lock is None else max(lock, tr)
+    return lock
+
+
+def _classify(r: float) -> str:
+    return "won" if r >= 0.5 else ("lost" if r <= -0.5 else "breakeven")
+
+
+def _replay_smart(trade: dict, t, o, h, l, c, m: dict) -> dict:
+    d = 1 if trade["direction"] == "BUY" else -1
+    entry, sl0, tp = float(trade["entry"]), float(trade["sl"]), float(trade["tp"])
+    risk = abs(entry - sl0)
+    out = {"status": "open", "closed_ts": None, "outcome_price": None, "result_r": None, "be_moved": False,
+           "be_ts": None, "current_sl": sl0, "max_r": 0.0, "min_r": 0.0, "last_r": 0.0, "events": [], "bars": 0,
+           "stop_r": -1.0, "exit_kind": None}
+    if risk <= 0 or len(t) == 0:
+        return out
+    reward_r = abs(tp - entry) / risk
+    start = int(trade["start_ts"])
+    idx = np.nonzero(t >= start)[0]
+    out["bars"] = int(len(idx))
+    stop_r, peak = -1.0, 0.0
+
+    def px(r):
+        return entry + d * r * risk
+
+    def finish(k, status_r, kind, price, text, ev_kind):
+        out.update(status=_classify(status_r), closed_ts=int(t[k]), outcome_price=price, result_r=round(status_r, 2),
+                   current_sl=px(stop_r), exit_kind=kind, stop_r=stop_r)
+        out["events"].append({"ts": int(t[k]), "kind": ev_kind, "text": text})
+        out["max_r"], out["min_r"] = round(out["max_r"], 2), round(out["min_r"], 2)
+        return out
+
+    for n_, k in enumerate(idx):
+        hi, lo, cl = float(h[k]), float(l[k]), float(c[k])
+        fav = ((hi - entry) if d == 1 else (entry - lo)) / risk
+        adv = ((entry - lo) if d == 1 else (hi - entry)) / risk
+        out["max_r"] = max(out["max_r"], fav)
+        out["min_r"] = min(out["min_r"], -adv)
+        sl_now = px(stop_r)
+        hit_sl = (lo <= sl_now) if d == 1 else (hi >= sl_now)
+        hit_tp = (hi >= tp) if d == 1 else (lo <= tp)
+        if hit_sl:                                              # a candle touching both: the stop wins (conservative)
+            if stop_r <= -0.999:
+                return finish(k, -1.0, "stop", sl0, f"Stop hit at {_fmt(sl0)} (-1R)", "loss")
+            return finish(k, stop_r, "trail", sl_now, f"Trailing stop hit at {_fmt(sl_now)} ({stop_r:+.2f}R)", "trail_exit")
+        if hit_tp:
+            return finish(k, reward_r, "tp", tp, f"Take-profit hit at {_fmt(tp)} (+{reward_r:.2f}R)", "win")
+        peak = max(peak, fav)
+        new = ladder_stop_r(peak, m)
+        if new is not None and new > stop_r + 1e-9:            # the stop only ever tightens; effective from the NEXT candle
+            stop_r = new
+            out["be_moved"] = out["be_moved"] or stop_r >= 0
+            if stop_r >= 0 and out["be_ts"] is None:
+                out["be_ts"] = int(t[k])
+            out["current_sl"] = px(stop_r)
+            out["events"].append({"ts": int(t[k]), "kind": "trail",
+                                  "text": f"Peak +{peak:.2f}R - stop moved to {_fmt(px(stop_r))} ({stop_r:+.2f}R)"})
+        c_r = (cl - entry) * d / risk
+        out["last_r"] = round(c_r, 2)
+        if m.get("early_exit"):
+            if n_ >= 1 and peak < 0.5 and c_r <= -m["fail_r"]:
+                return finish(k, c_r, "fail", cl, f"Closed {abs(c_r):.2f}R against the trade without ever working - left early at {_fmt(cl)}", "early_exit")
+            if peak < m["stale_peak"] and int(t[k]) - start >= m["stale_h"] * 3600 and -0.5 < c_r < 0.5:
+                return finish(k, c_r, "stale", cl, f"{m['stale_h']:g}h and never got past +{m['stale_peak']:g}R - setup dead, closed at {_fmt(cl)}", "early_exit")
+    out["max_r"], out["min_r"] = round(out["max_r"], 2), round(out["min_r"], 2)
+    out["stop_r"] = stop_r
+    return out
+
+
 def replay(trade: dict, t: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
-           be_at: float = 1.0) -> dict:
+           be_at: float = 1.0, mgmt: dict | None = None) -> dict:
     """trade = {direction, entry, sl, tp, start_ts}. t = candle OPEN times (epoch s), ascending.
 
     Rules (same as the backtest, so live results and backtest results mean the same thing):
@@ -30,6 +143,8 @@ def replay(trade: dict, t: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarr
       * if one candle spans BOTH ends we cannot know which came first: the live tracker is conservative and
         books it as the stop (the backtest approximates it from the candle open instead)
     """
+    if mgmt and mgmt.get("mode") == "smart":
+        return _replay_smart(trade, t, o, h, l, c, mgmt)
     d = 1 if trade["direction"] == "BUY" else -1
     entry, sl0, tp = float(trade["entry"]), float(trade["sl"]), float(trade["tp"])
     risk = abs(entry - sl0)
@@ -131,7 +246,9 @@ def assess(trade: dict, state: dict, metrics: dict, ctx: dict) -> dict:
     if metrics["progress"] >= 0.8:
         notes.append((2, f"{metrics['progress'] * 100:.0f}% of the way to the target - consider securing profit"))
     if state.get("be_moved"):
-        notes.append((1, f"Stop is at breakeven ({_fmt(state['current_sl'])}) - the trade can no longer lose"))
+        sr = state.get("stop_r")
+        notes.append((1, f"Stop locked at {_fmt(state['current_sl'])} ({sr:+.2f}R) - profit is protected, the stop trails as the trade moves" if sr is not None and sr > 0
+                      else f"Stop is at breakeven ({_fmt(state['current_sl'])}) - the trade can no longer lose"))
     if r_now >= 0.5 and not state.get("be_moved"):
         notes.append((1, f"+{r_now:.2f}R in profit - stop moves to entry at +{trade.get('be_at', 1.0):g}R"))
 

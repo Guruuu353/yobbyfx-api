@@ -238,6 +238,7 @@ class BridgeOrder(Base):
     """A trade the bridge hands to MetaTrader 5.
     awaiting  = manual mode: waiting for you to press Send      queued = ready, the EA has not fetched it yet
     sent      = the EA fetched it                                open   = filled in MT5
+    working   = v13 limit order resting at the broker, waiting for the pullback
     closed    = position closed in MT5                           rejected / failed = MT5 refused it (see note)
     skipped   = a rule or you said no                            expired / cancelled = never reached MT5"""
     __tablename__ = "bridge_orders"
@@ -284,3 +285,6 @@ class BridgeOrder(Base):
     cmd_tp = Column(Float, nullable=True)
     cmd_tries = Column(Integer, default=0)
     manage_note = Column(Text, nullable=True)             # last thing the manager did, and why
+    # --- v13: limit entry (auto-migrated). pullback = how far below (BUY) / above (SELL) the live price the limit order sits.
+    pullback = Column(Float, nullable=True)
+    limit_min = Column(Integer, nullable=True)            # minutes the limit order may wait for a fill

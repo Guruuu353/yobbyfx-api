@@ -144,6 +144,13 @@ class BacktestRequest(BaseModel):
     quality: Optional[str] = None     # standard | selective
     smc: Optional[str] = None         # off | confirm | strict (None = the Engine setting in the app)
     daily_stop: Optional[int] = None  # stop-outs per day before the pair is paused (0 = off)
+    precision: Optional[str] = None   # off | on | strict (None = the Engine setting in the app)
+    rr_mode: Optional[str] = None     # auto | fixed
+    rr_max: Optional[float] = None
+    exit_mode: Optional[str] = None   # smart | classic
+    early_exit: Optional[bool] = None
+    reentry: Optional[bool] = None
+    entry_mode: Optional[str] = None  # market | limit (limit = wait for the retest price; see backtest "limit" block)
 
 
 class BacktestOut(BaseModel):

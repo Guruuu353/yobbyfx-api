@@ -24,7 +24,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from . import sessions, trades as _tr
+from . import news as _news, reentry as _re, sessions, trades as _tr
 from .data_fetcher import INTERVAL_SECONDS, resample_ohlc
 from .strategy import Cfg, H1Ctx, H4Ctx, MIN_BARS, _tf_scale, engine_flags, evaluate_entry, min_agreement_for
 from .structure import Bars
@@ -178,7 +178,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                  df_1h: pd.DataFrame | None = None, breakeven_at_r: float = 1.0, style: str = "swing",
                  max_open: int = 1, spread: float = 0.0, slippage: float = 0.0, fill: str = "next_open",
                  collect_previews: bool = False, news_windows=(), amd_mode: str = "confirm", quality: str = "standard",
-                 daily_stop: int = 2, smc: str = "confirm", **cfg_extra) -> dict:
+                 daily_stop: int = 2, smc: str = "confirm", mgmt: dict | None = None, reentry: bool = True, entry_mode: str = "market", **cfg_extra) -> dict:
     """df_1h: real hourly history used to build the 1H/4H context, exactly like the live engine. Without it the
     1H/4H bars are derived from the entry candles.
     breakeven_at_r: once a trade is this many R in favor, its stop moves to entry (0 disables it).
@@ -217,6 +217,10 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     scalp = style == "scalp"
     cost_price = spread + 2.0 * slippage
     last_prev: dict[tuple, int] = {}
+    reclaim_q: list[dict] = []          # stopped-out trades that may get ONE stop-hunt re-entry (reentry.py)
+    skipped["reentry"] = 0
+    skipped["limit_missed"] = 0
+    missed_limit: list[dict] = []        # signals whose limit never filled, valued as if they had been taken at the market
     for i in range(30, n):
         T = int(ts_arr[i]) + step  # close time of candle i
         t_open = int(ts_arr[i])
@@ -246,7 +250,20 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                 continue
         elif h4.trend == 0 or h1.trend != h4.trend:
             continue
-        res = evaluate_entry(h4, h1, be, i, cfg, bool(sess[i]), True, lv.at(T), fast=True)
+        res = None
+        if reentry and reclaim_q:
+            reclaim_q[:] = [q for q in reclaim_q if i - 1 <= q["_j0"] + _re.window_bars(step) + 1]
+            for q in list(reclaim_q):
+                if q["_j0"] >= i:
+                    continue
+                nb = _news.hit(cfg.news_windows, T)[0] is not None if cfg.news_windows else False
+                rc = _re.check(q, be, i, cfg, h4, h1, lv.at(T), bool(sess[i]), nb)
+                if rc is not None:
+                    res = {**rc, "d": 1 if rc["direction"] == "BUY" else -1}
+                    reclaim_q.remove(q)
+                    break
+        if res is None:
+            res = evaluate_entry(h4, h1, be, i, cfg, bool(sess[i]), True, lv.at(T), fast=True)
         fired = res["direction"] in ("BUY", "SELL")
 
         if collect_previews and not fired:
@@ -261,7 +278,33 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
         up = direction == "BUY"
         sig_entry, sl, tp = float(res["entry"]), float(res["stop_loss"]), float(res["take_profit"])
         risk_sig = abs(sig_entry - sl)
-        if fill == "close":
+        limited = False
+        rt = res.get("retest_entry") if (entry_mode == "limit" and not res.get("reentry")) else None
+        if rt and i + 1 < n:
+            # LIMIT entry at the retest price (same stop, same target, smaller risk). It fills only if a later candle trades down / up to it
+            # within valid_bars, and is cancelled if price reaches the TARGET first (the move left without us).
+            lp, fill_i = float(rt["price"]), None
+            for j in range(i + 1, min(i + 1 + int(rt["valid_bars"]), n)):
+                if (l_arr[j] <= lp) if up else (h_arr[j] >= lp):
+                    fill_i = j
+                    break
+                if (h_arr[j] >= tp) if up else (l_arr[j] <= tp):
+                    break
+            if fill_i is None:
+                skipped["limit_missed"] += 1
+                m_entry = float(o_arr[i + 1])
+                if abs(m_entry - sl) > 1e-9 and not ((m_entry >= tp) if up else (m_entry <= tp)):          # what the market order would have done
+                    ms = _tr.replay({"direction": direction, "entry": m_entry, "sl": sl, "tp": tp, "start_ts": int(ts_arr[i + 1])},
+                                    ts_arr[i + 1:i + 1 + EXPIRE_SECONDS // step], o_arr[i + 1:i + 1 + EXPIRE_SECONDS // step],
+                                    h_arr[i + 1:i + 1 + EXPIRE_SECONDS // step], l_arr[i + 1:i + 1 + EXPIRE_SECONDS // step],
+                                    c_arr[i + 1:i + 1 + EXPIRE_SECONDS // step], be_at=breakeven_at_r, mgmt=mgmt)
+                    if ms["status"] in ("won", "lost", "breakeven"):
+                        missed_limit.append({"ts": int(ts_arr[i]), "result": ms["status"], "r": float(ms["result_r"] or 0.0)})
+                continue
+            limited = True
+            fill_px = min(lp, float(o_arr[fill_i])) if up else max(lp, float(o_arr[fill_i]))      # a gap through the limit fills at the open
+            entry, start_i = fill_px, fill_i
+        elif fill == "close":
             if i + 1 >= n:
                 continue
             entry, start_i = sig_entry, i + 1
@@ -272,10 +315,11 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
         risk = abs(entry - sl)
         past_tp = (entry >= tp) if up else (entry <= tp)
         past_sl = (entry <= sl) if up else (entry >= sl)
-        if risk <= 1e-9 or past_tp or past_sl or abs(entry - sig_entry) > 0.5 * risk_sig:
+        if risk <= 1e-9 or past_tp or past_sl or (not limited and abs(entry - sig_entry) > 0.5 * risk_sig):
             skipped["missed_fill"] += 1
             continue
-        if cool_s and direction in last_loss and last_loss[direction] <= int(ts_arr[i]) < last_loss[direction] + cool_s:
+        is_re = bool(res.get("reentry"))
+        if cool_s and not is_re and direction in last_loss and last_loss[direction] <= int(ts_arr[i]) < last_loss[direction] + cool_s:
             skipped["cooldown"] += 1
             continue
         if daily_stop > 0:                      # circuit breaker: N stop-outs already booked today -> done for the day
@@ -292,7 +336,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                 "trade_type": res.get("trade_type"), "amd": res.get("amd_tag"), "confirms": res.get("confirm_count"),
                 "smc": ({k: (bool(v) if k in ("fresh", "disp", "htf", "idm", "breaker") else v) for k, v in res["smc"].items() if k != "zone_touches"}
                         if res.get("smc") else None),
-                "confirmations": res.get("confirmations"), "headline": res.get("headline")}
+                "confirmations": res.get("confirmations"), "headline": res.get("headline"), "reentry": is_re, "limit": limited}
         if open_ts:
             ok, _why = can_open([{"direction": t["direction"], "entry": t["entry"], "sl": t["sl"]} for t in open_ts],
                                 {"direction": direction, "entry": entry, "sl": sl}, max_open=max_open)
@@ -305,17 +349,18 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
         end_i = int(np.searchsorted(ts_arr, stop_at, side="right"))
         sl_ = slice(start_i, max(end_i, start_i + 1))
         st = _tr.replay({"direction": direction, "entry": entry, "sl": sl, "tp": tp, "start_ts": int(ts_arr[start_i])},
-                        ts_arr[sl_], o_arr[sl_], h_arr[sl_], l_arr[sl_], c_arr[sl_], be_at=breakeven_at_r)
+                        ts_arr[sl_], o_arr[sl_], h_arr[sl_], l_arr[sl_], c_arr[sl_], be_at=breakeven_at_r, mgmt=mgmt)
         cost_r = cost_price / risk if cost_price else 0.0
         cand["cost_r"] = round(cost_r, 3)
         cand["be_moved"] = bool(st["be_moved"])
         cand["max_r"], cand["min_r"] = st["max_r"], st["min_r"]
+        cand["exit_kind"], cand["stop_r"] = st.get("exit_kind"), st.get("stop_r")
         if st["status"] == "won":
             cand.update(result="win", r_gross=st["result_r"], exit_ts=st["closed_ts"], exit_price=st["outcome_price"])
         elif st["status"] == "lost":
-            cand.update(result="loss", r_gross=-1.0, exit_ts=st["closed_ts"], exit_price=st["outcome_price"])
+            cand.update(result="loss", r_gross=st["result_r"] if st["result_r"] is not None else -1.0, exit_ts=st["closed_ts"], exit_price=st["outcome_price"])
         elif st["status"] == "breakeven":
-            cand.update(result="breakeven", r_gross=0.0, exit_ts=st["closed_ts"], exit_price=entry)
+            cand.update(result="breakeven", r_gross=st["result_r"] or 0.0, exit_ts=st["closed_ts"], exit_price=st["outcome_price"] or entry)
         elif end_i < n:
             cand.update(result="expired", r_gross=0.0, exit_ts=int(ts_arr[min(end_i, n - 1)]), exit_price=None)
         else:
@@ -328,6 +373,9 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
             cand["r"] = 0.0
         if cand["result"] == "loss":
             last_loss[direction] = max(last_loss.get(direction, 0), int(cand["exit_ts"]))
+            if reentry and not is_re and cand.get("exit_kind") == "stop":      # only a real stop-out (a possible raid) earns a second look
+                reclaim_q.append({"direction": direction, "entry": entry, "sl": sl, "exit_ts": int(cand["exit_ts"]), "agreement": cand["agreement"],
+                                  "grade": cand["grade"], "style": style, "_j0": int(np.searchsorted(ts_arr, int(cand["exit_ts"]), side="left"))})
         trades.append(cand)
         open_ts.append(cand)
 
@@ -346,6 +394,16 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     out["min_agreement_requested"] = min_agreement
     out["min_agreement_effective"] = round(eff_min, 1)
     out["breakeven_at_r"] = breakeven_at_r
+    out["mgmt"] = (mgmt or {"mode": "classic"}).get("mode", "classic")
+    out["reentries"] = sum(1 for t in trades if t.get("reentry"))
+    out["entry_mode"] = entry_mode
+    if entry_mode == "limit":
+        filled = sum(1 for t in trades if t.get("limit"))
+        out["limit"] = {"filled": filled, "missed": len(missed_limit) + max(0, skipped["limit_missed"] - len(missed_limit)),
+                        "missed_known": len(missed_limit), "missed_wins": sum(1 for m in missed_limit if m["result"] == "won"),
+                        "missed_losses": sum(1 for m in missed_limit if m["result"] == "lost"),
+                        "missed_net_r": round(sum(m["r"] for m in missed_limit), 2),
+                        "note": "Missed = the limit never filled (or the target was reached first). missed_net_r is what a market order would have made on those."}
     out["from_ts"], out["to_ts"] = int(ts_arr[0]), int(ts_arr[-1])
     out["fill"], out["spread"], out["slippage"] = fill, spread, slippage
     out["skipped"] = skipped
@@ -389,3 +447,27 @@ def _note_preview(previews: list, last: dict, res: dict, i: int, ts, step: int, 
     previews.append({"ts": int(ts[i]), "direction": "BUY" if d > 0 else "SELL", "kind": kind, "blocked_by": blocked,
                      "why": why, "pattern": p.get("label"), "zone": (res.get("zone") or {}).get("source"),
                      "price": res.get("price")})
+
+
+def run_backtest_split(*args, **kw) -> dict:
+    """entry_mode "both": half the risk goes in at the market straight away, half rests as a limit order at the retest price.
+    Valued as 0.5 x (the market run) + 0.5 x (the limit run, filled trades only). Each leg is simulated on its own, so the max-open /
+    overlap interaction between the two legs is not modelled - treat the total as an estimate, the two leg totals as exact."""
+    kw.pop("entry_mode", None)
+    m = run_backtest(*args, entry_mode="market", **kw)
+    l = run_backtest(*args, entry_mode="limit", **kw)
+    legs = []
+    for leg, src in (("market", m), ("limit", l)):
+        for t in src["trades"]:
+            legs.append({**t, "r": round(t["r"] * 0.5, 4), "leg": leg})
+    legs.sort(key=lambda t: t["entry_ts"])
+    closed = sorted((t for t in legs if t.get("result") in ("win", "loss", "breakeven")), key=lambda t: t["exit_ts"])
+    out = {**m, **summarize(closed + [t for t in legs if t.get("result") in ("open", "expired")])}
+    out["trades"] = legs
+    out["equity_ts"] = m.get("equity_ts", [])[:1] + [t["exit_ts"] for t in closed]
+    out["entry_mode"] = "both"
+    out["limit"] = l.get("limit")
+    out["split"] = {"market_leg_net_r": round(0.5 * m["net_r"], 2), "limit_leg_net_r": round(0.5 * l["net_r"], 2),
+                    "market_only_net_r": m["net_r"], "limit_only_net_r": l["net_r"],
+                    "note": "Each leg carries half the risk. Totals are an estimate: the legs are simulated separately."}
+    return out

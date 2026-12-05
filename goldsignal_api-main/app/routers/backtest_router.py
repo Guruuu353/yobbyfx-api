@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
-from .. import models, schemas, auth, backtest as bt, news as news_mod, settings as settings_mod
+from .. import models, schemas, auth, backtest as bt, news as news_mod, settings as settings_mod, trades as trades_mod
 from ..data_fetcher import DataUnavailable, drop_incomplete, get_candles
 from ..database import SessionLocal, get_db
 
@@ -53,16 +53,25 @@ def _prepare(payload: schemas.BacktestRequest):
 
 def _engine(payload) -> dict:
     ep = settings_mod.engine_prefs()
+    g = lambda k: getattr(payload, k, None)          # noqa: E731
+    exit_mode = g("exit_mode") if g("exit_mode") in ("smart", "classic") else ep["exit_mode"]
     return {"amd_mode": payload.amd if payload.amd in ("off", "confirm", "require") else ep["amd"],
             "quality": payload.quality if payload.quality in ("standard", "selective") else ep["quality"],
             "daily_stop": payload.daily_stop if payload.daily_stop is not None else ep["daily_stop"],
-            "smc": getattr(payload, "smc", None) if getattr(payload, "smc", None) in ("off", "confirm", "strict") else ep["smc"]}
+            "smc": g("smc") if g("smc") in ("off", "confirm", "strict") else ep["smc"],
+            "precision": g("precision") if g("precision") in ("off", "on", "strict") else ep["precision"],
+            "rr_mode": g("rr_mode") if g("rr_mode") in ("auto", "fixed") else ep["rr_mode"],
+            "rr_min": ep["rr_min"], "rr_max": g("rr_max") or ep["rr_max"],
+            "entry_mode": g("entry_mode") if g("entry_mode") in ("market", "limit", "both") else "market",
+            "reentry": ep["reentry"] if g("reentry") is None else bool(g("reentry")),
+            "mgmt": trades_mod.mgmt_of({"mode": exit_mode, "early_exit": ep["early_exit"] if g("early_exit") is None else g("early_exit")})}
 
 
 def _run(payload, df, df1, nwin, eng: dict, rr=None, be=None) -> dict:
     price = float(df["Close"].iloc[-1])
     spread = payload.spread if payload.spread is not None else round(price * 0.0001, 6)   # ~1 basis point of price
-    return bt.run_backtest(df, payload.entry_interval, rr if rr is not None else payload.risk_reward, payload.min_agreement,
+    runner = bt.run_backtest_split if eng.get("entry_mode") == "both" else bt.run_backtest
+    return runner(df, payload.entry_interval, rr if rr is not None else payload.risk_reward, payload.min_agreement,
                            payload.sessions_only, payload.symbol, df1, be if be is not None else payload.breakeven_at_r,
                            style=payload.style, max_open=3 if payload.style == "swing" else 2, sens=payload.sens,
                            spread=spread, slippage=payload.slippage,
@@ -124,6 +133,25 @@ COMPARE = [
     ("smc_confirm", "SMC confirm (breakers, inducement, quality scored)", {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm"}),
     ("smc_strict", "SMC strict (2+ quality factors, inducement, kill-zone scalps)", {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "strict"}),
     ("smc_best", "SMC strict + selective quality", {"amd_mode": "confirm", "quality": "selective", "daily_stop": 2, "smc": "strict"}),
+    # v13: the new accuracy / exit / reward rules, one at a time and together, on the SAME candles
+    ("v12", "Old rules: no precision filters, fixed reward, classic break-even, no re-entry",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "off", "rr_mode": "fixed", "exit": "classic", "reentry": False}),
+    ("v13_filters", "+ precision filters only (opposing zone, structure, overlap-chop)",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "fixed", "exit": "classic", "reentry": False}),
+    ("v13_exits", "+ precision + smart trailing stop",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "fixed", "exit": "smart", "reentry": False}),
+    ("v13_auto", "+ precision + smart stop + dynamic R:R",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": False}),
+    ("v13_full", "Everything: precision + smart stop + dynamic R:R + stop-hunt re-entry",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True}),
+    ("v13_limit", "Everything + LIMIT entry at the retest price (MT5 limit orders: set in Bridge) - some signals never fill",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "entry_mode": "limit"}),
+    ("v13_both", "Everything + HALF at the market now, HALF as a limit order (hybrid: the instant leg keeps the runaway trades)",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "entry_mode": "both"}),
+    ("v13_early", "Everything + close early when a trade never works",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "early": True, "reentry": True}),
+    ("v13_strict", "Everything + strict precision (displacement + FVG required)",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "strict", "rr_mode": "auto", "exit": "smart", "reentry": True}),
     ("quick1", "Quick exit: 1R target, no breakeven", {"amd_mode": "off", "quality": "standard", "daily_stop": 2, "rr": 1.0, "be": 0}),
     ("quick15", "Quick exit: 1.5R target, no breakeven", {"amd_mode": "off", "quality": "standard", "daily_stop": 2, "rr": 1.5, "be": 0}),
     ("sel_quick1", "Selective + 1R target", {"amd_mode": "off", "quality": "selective", "daily_stop": 2, "rr": 1.0, "be": 0}),
@@ -143,7 +171,13 @@ def _compare_body(payload, db: Session, progress=None) -> dict:
     for n_done, (key, label, eng_full) in enumerate(COMPARE):
         if progress:
             progress(n_done, len(COMPARE), label)
-        eng = {k: v for k, v in eng_full.items() if k not in ("rr", "be")}
+        eng = {**_engine(payload), **{k: v for k, v in eng_full.items() if k not in ("rr", "be", "exit", "early")}}
+        if "exit" in eng_full:
+            eng["mgmt"] = trades_mod.mgmt_of({"mode": eng_full["exit"], "early_exit": bool(eng_full.get("early"))})
+        elif "rr" in eng_full or "be" in eng_full:
+            eng["mgmt"] = {"mode": "classic"}                 # the quick-exit rows are defined with the classic break-even rule
+        if "precision" not in eng_full:                       # the older rows keep the v12 entry rules so they stay comparable
+            eng.update(precision="off", rr_mode="fixed", reentry=False)
         r = _run(payload, df, df1, nwin, eng, rr=eng_full.get("rr"), be=eng_full.get("be"))
         cl = [t for t in r["trades"] if t.get("result") in ("win", "loss", "breakeven")]
         oos = [t for t in cl if t["entry_ts"] >= split]
@@ -259,6 +293,13 @@ class EngineSettings(BaseModel):
     quality: Optional[str] = None
     daily_stop: Optional[int] = None
     smc: Optional[str] = None
+    precision: Optional[str] = None      # off | on | strict
+    rr_mode: Optional[str] = None        # auto | fixed
+    rr_min: Optional[float] = None
+    rr_max: Optional[float] = None
+    exit_mode: Optional[str] = None      # smart | classic
+    early_exit: Optional[bool] = None
+    reentry: Optional[bool] = None
 
 
 @eng_router.get("/settings")
@@ -270,4 +311,5 @@ def get_engine(user: models.User = Depends(auth.get_current_user)):
 def put_engine(p: EngineSettings, user: models.User = Depends(auth.get_current_user)):
     from ..routers import signals_router
     signals_router._REPLAY_CACHE.clear()
-    return settings_mod.set_engine_prefs(p.amd, p.quality, p.daily_stop, p.smc)
+    return settings_mod.set_engine_prefs(p.amd, p.quality, p.daily_stop, p.smc, p.precision, p.rr_mode, p.rr_min, p.rr_max,
+                                         p.exit_mode, p.early_exit, p.reentry)

@@ -12,7 +12,10 @@ Pure functions (no database, no network) so they can be unit-tested; `bridge.py`
 """
 from __future__ import annotations
 
+from . import trades as _trades
+
 GOOD_APPROVAL = ("forming", "approved", "needs_confirm")
+STRICT_APPROVAL = ("approved", "needs_confirm")      # v13: the trigger candle must have CLOSED - a still-forming one is what got stopped out early
 
 
 # ------------------------------------------------------------------------------------------ early entry
@@ -38,8 +41,9 @@ def early_entry(side: dict | None, price: float | None, atr: float | None, cfg: 
         return None, "counter-trend side"
     if not side.get("in_zone"):
         return None, "price is not inside the 1H zone yet"
-    if ((side.get("approval") or {}).get("state")) not in GOOD_APPROVAL:
-        return None, "no trigger candle forming or closed at the zone"
+    if ((side.get("approval") or {}).get("state")) not in (STRICT_APPROVAL if cfg.get("early_strict", True) else GOOD_APPROVAL):
+        return None, ("the trigger candle has not closed yet (early_strict)" if cfg.get("early_strict", True)
+                      else "no trigger candle forming or closed at the zone")
     stages = {s["key"]: s for s in side.get("stages") or []}
     for k in ("trend", "zone", "session", "news"):
         if k in stages and stages[k]["state"] in ("blocked",):
@@ -110,8 +114,22 @@ def manage(o: dict, brain: dict | None, cfg: dict, now: float, news: dict | None
         if r >= 0.3 and not _better(buy, sl, op):
             out.append({"type": "modify", "sl": op, "why": "News ahead: stop to break-even"})
 
-    # ---- trailing stop: lock (best R - gap) once past trail_start_r
-    if cfg["trail_start_r"] > 0 and best >= cfg["trail_start_r"]:
+    # ---- v13 smart exits: the same R ladder the backtest and the signal tracker use (trades.ladder_stop_r)
+    mg = _trades.mgmt_of({"mode": cfg.get("exit_mode", "smart"), "early_exit": cfg.get("early_exit", False)})
+    if mg["mode"] == "smart":
+        if mg["early_exit"] and held >= step:
+            if best < 0.5 and r <= -mg["fail_r"]:
+                return [{"type": "close", "why": f"Never worked and now {abs(r):.2f}R against the trade - leaving early instead of waiting for the full stop"}]
+            if best < mg["stale_peak"] and held >= mg["stale_h"] * 3600 and -0.5 < r < 0.5:
+                return [{"type": "close", "why": f"{mg['stale_h']:g}h without progress - setup is dead, freeing the risk"}]
+        lock = _trades.ladder_stop_r(best, mg)
+        if lock is not None:
+            new_sl = op + (lock * risk if buy else -lock * risk)
+            if _better(buy, new_sl, sl) and (not out or _better(buy, new_sl, out[-1]["sl"])):
+                out = [m for m in out if m["type"] != "modify"]
+                out.append({"type": "modify", "sl": new_sl, "why": f"Peak +{best:.2f}R: stop to {lock:+.2f}R ({new_sl:.5g})"})
+    # ---- classic trailing stop: lock (best R - gap) once past trail_start_r
+    elif cfg["trail_start_r"] > 0 and best >= cfg["trail_start_r"]:
         lock = best - cfg["trail_gap_r"]
         new_sl = op + (lock * risk if buy else -lock * risk)
         if _better(buy, new_sl, sl) and (not out or _better(buy, new_sl, out[-1]["sl"])):

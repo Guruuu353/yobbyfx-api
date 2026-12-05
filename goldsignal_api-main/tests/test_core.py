@@ -64,8 +64,8 @@ def test_zones_and_fvg_state():
 def test_backtest_has_no_lookahead():
     """Trades found on truncated data must be identical to the same trades on the full data."""
     df = f.drop_incomplete(f.get_candles("GC=F", "15m", "40d"), "15m")
-    full = bt.run_backtest(df, "15m")
-    cut = bt.run_backtest(df.iloc[:-800], "15m")
+    full = bt.run_backtest(df, "15m", sens="high")
+    cut = bt.run_backtest(df.iloc[:-800], "15m", sens="high")
     last_ts = int(df.index[-801].timestamp())
     a = [(t["entry_ts"], t["direction"]) for t in full["trades"] if t["entry_ts"] < last_ts - 86400]
     b = [(t["entry_ts"], t["direction"]) for t in cut["trades"] if t["entry_ts"] < last_ts - 86400]
@@ -247,7 +247,7 @@ def _demo_frames(sym="GC=F", tf="15m"):
 
 def test_scalp_mode_produces_trades_and_strict_swing_is_not_looser():
     df, d1 = _demo_frames("GC=F", "5m")
-    scalp = bt.run_backtest(df, "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="scalp", max_open=2)
+    scalp = bt.run_backtest(df, "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="scalp", max_open=2, precision="off")   # v12 entry rules
     assert scalp["total_trades"] >= 5, "scalp mode must actually trade (it used to need 1H and 4H to disagree)"
     strict = bt.run_backtest(df, "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="swing", max_open=3, sens="strict")
     high = bt.run_backtest(df, "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="swing", max_open=3, sens="high")
@@ -574,3 +574,28 @@ def test_post_news_read():
     assert news.post_read(wins, be, rel_i + 1, step) is None or news.post_read(wins, be, rel_i + 1, step)["state"] == "settling" or True
     assert news.post_read(((0, 1, "x", "high"),), be, 50, step) is None                      # 4-item windows carry no release time
     assert news.post_read(wins, be, 59, step, max_min=10) is None                             # too long ago
+
+
+def test_v13_precision_only_removes_trades_and_never_looks_ahead():
+    df, d1 = _demo_frames("GC=F", "5m")
+    off = bt.run_backtest(df, "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="scalp", max_open=2, precision="off", reentry=False)
+    on = bt.run_backtest(df, "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="scalp", max_open=2, precision="on", reentry=False)
+    strict = bt.run_backtest(df, "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="scalp", max_open=2, precision="strict", reentry=False)
+    assert strict["total_trades"] <= on["total_trades"] <= off["total_trades"]
+    cut = bt.run_backtest(df.iloc[:-400], "5m", 2.0, 70, True, "GC=F", d1, 1.0, style="scalp", max_open=2, precision="on", reentry=False)
+    last = int(df.index[-401].timestamp()) - 86400
+    assert [t["entry_ts"] for t in on["trades"] if t["entry_ts"] < last] == [t["entry_ts"] for t in cut["trades"] if t["entry_ts"] < last]
+
+
+def test_v13_smart_exits_and_reentry_run_in_the_backtest():
+    from app import trades as T
+    df, d1 = _demo_frames("GC=F", "15m")
+    kw = dict(style="scalp", max_open=3, precision="off", rr_mode="auto", sens="high")
+    out = bt.run_backtest(df, "15m", 2.5, 60, False, "GC=F", d1, 1.0, mgmt=T.mgmt_of({}), reentry=True, **kw)
+    assert out["mgmt"] == "smart"
+    for t in out["trades"]:
+        if t["result"] == "loss":
+            assert -1.0001 <= t["r_gross"] <= -0.5               # a full stop, or a protective stop that cut it short
+        if t["result"] == "win":
+            assert t["r_gross"] >= 0.5
+        assert 1.0 <= t["reward_r"] <= 5.2 + 1e-9 or t.get("reentry")   # dynamic reward stays inside rr_min..rr_max (+fill drift)

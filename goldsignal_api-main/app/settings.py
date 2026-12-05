@@ -18,7 +18,10 @@ _lock = threading.Lock()
 _state: dict | None = None
 DEFAULTS = {"anchor": "ny_close", "server_offset": 3.0, "offsets": {}, "offset_set_at": {},
             "news": {"filter": "high", "before": 30, "after": 20},
-            "engine": {"amd": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm"}}
+            "engine": {"amd": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm",
+                       # v13: entry accuracy, dynamic reward, exits, second chance after a stop-hunt
+                       "precision": "on", "rr_mode": "auto", "rr_min": 1.5, "rr_max": 5.0,
+                       "exit_mode": "smart", "early_exit": False, "reentry": True}}
 
 
 def _load() -> dict:
@@ -106,9 +109,40 @@ def engine_prefs() -> dict:
         return {**DEFAULTS["engine"], **(_load().get("engine") or {})}
 
 
-def set_engine_prefs(amd: str | None = None, quality: str | None = None, daily_stop: int | None = None, smc: str | None = None) -> dict:
+def engine_kwargs() -> dict:
+    """The engine switches as keyword arguments for run_backtest / Cfg (one place, so live, replay and backtest agree)."""
+    from . import trades as _trades
+    ep = engine_prefs()
+    return {"amd_mode": ep["amd"], "quality": ep["quality"], "daily_stop": ep["daily_stop"], "smc": ep["smc"],
+            "precision": ep["precision"], "rr_mode": ep["rr_mode"], "rr_min": ep["rr_min"], "rr_max": ep["rr_max"],
+            "reentry": bool(ep["reentry"]), "mgmt": _trades.mgmt_of({"mode": ep["exit_mode"], "early_exit": ep["early_exit"]})}
+
+
+def mgmt() -> dict:
+    return engine_kwargs()["mgmt"]
+
+
+def set_engine_prefs(amd: str | None = None, quality: str | None = None, daily_stop: int | None = None, smc: str | None = None,
+                     precision: str | None = None, rr_mode: str | None = None, rr_min: float | None = None, rr_max: float | None = None,
+                     exit_mode: str | None = None, early_exit: bool | None = None, reentry: bool | None = None) -> dict:
     with _lock:
         cur = {**DEFAULTS["engine"], **(_load().get("engine") or {})}
+        if precision in ("off", "on", "strict"):
+            cur["precision"] = precision
+        if rr_mode in ("auto", "fixed"):
+            cur["rr_mode"] = rr_mode
+        if rr_min is not None:
+            cur["rr_min"] = max(1.0, min(4.0, float(rr_min)))
+        if rr_max is not None:
+            cur["rr_max"] = max(1.5, min(10.0, float(rr_max)))
+        if cur["rr_max"] < cur["rr_min"]:
+            cur["rr_max"] = cur["rr_min"]
+        if exit_mode in ("smart", "classic"):
+            cur["exit_mode"] = exit_mode
+        if early_exit is not None:
+            cur["early_exit"] = bool(early_exit)
+        if reentry is not None:
+            cur["reentry"] = bool(reentry)
         if smc in ("off", "confirm", "strict"):
             cur["smc"] = smc
         if amd in ("off", "confirm", "require"):

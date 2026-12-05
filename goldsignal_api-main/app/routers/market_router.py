@@ -326,3 +326,47 @@ async def import_history(request: Request, symbol: str, interval: Literal["1m", 
         raise HTTPException(400, str(e))
     data_fetcher._mem.clear()          # so charts / backtests see the new history immediately
     return res
+
+
+# ---------------------------------------------------------------- long-term view (v13)
+@router.get("/position")
+def position_view(symbols: str = Query("", description="comma separated app symbols; empty = My pairs"),
+                  user: models.User = Depends(auth.get_current_user)):
+    """Week / month bias per pair and the best long-term setups (daily candles; see position.py)."""
+    from .. import position as pos
+    from ..database import SessionLocal
+    from .. import bridge as bridge_mod
+    syms = [x.strip() for x in symbols.split(",") if x.strip()]
+    if not syms:
+        db = SessionLocal()
+        try:
+            syms = list(bridge_mod.my_pairs(db, user.id) or list(bridge_mod.KNOWN)[:12])
+        finally:
+            db.close()
+    out, errors = [], {}
+    for sym in syms[:16]:
+        try:
+            dfd = drop_incomplete(get_candles(sym, "1d"), "1d")
+            out.append(pos.analyse(dfd, sym))
+        except DataUnavailable as e:
+            errors[sym] = str(e)
+        except Exception as e:  # noqa: BLE001 - one broken pair must not hide the others
+            errors[sym] = f"{type(e).__name__}: {e}"
+    rank = {"trade": 0, "wait": 1, "avoid": 2}
+    flat = []
+    for a in out:
+        for v in (a.get("views") or {}).values():
+            flat.append({"symbol": a["symbol"], **{k: v[k] for k in ("horizon", "label", "direction", "grade", "score", "status", "best", "plan")}})
+    flat.sort(key=lambda x: (rank.get(x["status"], 3), -x["score"]))
+    return {"pairs": out, "ideas": flat, "errors": errors, "min_rr": pos.MIN_RR}
+
+
+@router.get("/position/track")
+def position_track(symbol: str, horizon: Literal["week", "month"] = "week", user: models.User = Depends(auth.get_current_user)):
+    """How this pair's long-term calls would have worked over the stored daily history (point-in-time, no look-ahead)."""
+    from .. import position as pos
+    try:
+        dfd = drop_incomplete(get_candles(symbol, "1d"), "1d")
+    except DataUnavailable as e:
+        raise _503(e)
+    return pos.track_record(dfd, horizon)

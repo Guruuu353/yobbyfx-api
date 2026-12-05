@@ -33,15 +33,16 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import autopilot, live_feed, models
+from . import exposure
 from . import settings as settings_mod
 from .models import utcnow
 
 log = logging.getLogger("goldsignal.bridge")
 
 MODES = ("off", "manual", "auto")
-ACTIVE = ("awaiting", "queued", "sent", "open")
+ACTIVE = ("awaiting", "queued", "sent", "working", "open")
 GRADE_RANK = {"C": 0, "B": 1, "A": 2, "A+": 3}
-EA_VERSION = "2.4"
+EA_VERSION = "2.5"
 MAX_PAIRS = 12             # pairs one user can watch / trade at once (every pair is scanned, kept live and fed by the EA)
 REDELIVER_SEC = 10          # an order the EA has not confirmed is offered again after this many seconds (it de-duplicates by id)
 ENTRY_TFS = ("1m", "5m", "15m", "30m")
@@ -70,11 +71,14 @@ DEFAULTS: dict = {
     # --- execution
     "expire_min": 10, "be_at_r": 1.0, "price_mode": "relative", "max_drift_r": 0.5, "max_spread_pts": 0, "slippage_pts": 30, "minlot_x": 1.5,
     "demo_only": True,
+    "entry_mode": "market",         # v13: market = enter at once | limit = rest a pending order at the retest price | both = half of each
+    "max_same_ccy": 2,              # v13: at most this many open trades on the same side of one currency (0 = off). BUY EURUSD + BUY GBPUSD = 2 x short USD
     # --- v2 early entries: the brain reads a setup before the candle-close signal -> enter on the live MT5 price
     "early_enabled": False, "early_min_pct": 80, "early_min_brain": 55, "early_risk_factor": 0.5, "early_topup": True,
-    "early_ttl_bars": 3,
+    "early_ttl_bars": 3, "early_strict": True,
     # --- v2 live management (done on every poll, ~2 s, with the broker price)
     "trail_start_r": 1.5, "trail_gap_r": 1.0, "flip_close_pct": 85, "fade_pct": 30,
+    "exit_mode": "smart", "early_exit": False,       # v13: smart = R ladder (-0.3R at +1R, +0.2R at +1.5R, trailing from +2R); classic = break-even + fixed trail
     "news_action": "breakeven", "news_guard_min": 5, "daily_loss_pct": 3.0,
     # --- naming
     "suffix": "", "overrides": {}, "magic": 770011, "comment": "GoldSignal",
@@ -123,6 +127,7 @@ def clean_config(raw: dict | None, base: dict | None = None) -> dict:
     out["max_open_per_pair"] = _num(raw.get("max_open_per_pair", out["max_open_per_pair"]), 1, 5, out["max_open_per_pair"], int)
     out["daily_loss_r"] = _num(raw.get("daily_loss_r", out["daily_loss_r"]), 0, 50, out["daily_loss_r"])
     out["expire_min"] = _num(raw.get("expire_min", out["expire_min"]), 1, 120, out["expire_min"], int)
+    out["max_same_ccy"] = _num(raw.get("max_same_ccy", out["max_same_ccy"]), 0, 8, out["max_same_ccy"], int)
     out["be_at_r"] = _num(raw.get("be_at_r", out["be_at_r"]), 0, 5, out["be_at_r"])
     out["max_drift_r"] = _num(raw.get("max_drift_r", out["max_drift_r"]), 0.05, 3, out["max_drift_r"])
     out["max_spread_pts"] = _num(raw.get("max_spread_pts", out["max_spread_pts"]), 0, 5000, out["max_spread_pts"], int)
@@ -130,7 +135,11 @@ def clean_config(raw: dict | None, base: dict | None = None) -> dict:
     out["minlot_x"] = _num(raw.get("minlot_x", out["minlot_x"]), 1, 10, out["minlot_x"])
     if raw.get("news_action") in ("off", "breakeven", "close"):
         out["news_action"] = raw["news_action"]
-    for k in ("early_enabled", "early_topup"):
+    if raw.get("entry_mode") in ("market", "limit", "both"):
+        out["entry_mode"] = raw["entry_mode"]
+    if raw.get("exit_mode") in ("smart", "classic"):
+        out["exit_mode"] = raw["exit_mode"]
+    for k in ("early_enabled", "early_topup", "early_strict", "early_exit"):
         if k in raw:
             out[k] = bool(raw[k])
     out["early_min_pct"] = _num(raw.get("early_min_pct", out["early_min_pct"]), 50, 100, out["early_min_pct"])
@@ -228,7 +237,8 @@ def order_out(o: models.BridgeOrder) -> dict:
             "profit": o.profit, "created_at": _ts(o.created_at), "expires_at": _ts(o.expires_at), "opened_at": _ts(o.opened_at),
             "closed_at": _ts(o.closed_at), "close_requested": bool(o.close_requested),
             "kind": o.kind or "signal", "confirmed": bool(o.confirmed), "brain_pct": o.brain_pct, "sl_now": o.sl_now, "tp_now": o.tp_now,
-            "price_now": o.price_now, "profit_now": o.profit_now, "max_r": o.max_r, "manage_note": o.manage_note}
+            "price_now": o.price_now, "profit_now": o.profit_now, "max_r": o.max_r, "manage_note": o.manage_note,
+            "pullback": o.pullback, "limit": bool(o.pullback)}
 
 
 def view(db, user) -> dict:
@@ -405,10 +415,17 @@ def evaluate(db, user_id: int, cfg: dict, rec, age_bars: int, brain_score: float
         if brain_score < cfg["min_brain"]:
             return False, f"Brain score {brain_score:.0f} is below your minimum ({cfg['min_brain']})"
     act = db.query(models.BridgeOrder).filter(models.BridgeOrder.user_id == user_id, models.BridgeOrder.status.in_(ACTIVE)).all()
-    if len(act) >= cfg["max_open"]:
-        return False, f"{len(act)} bridge trades already active (limit {cfg['max_open']})"
-    if not bypass_pair and sum(1 for o in act if o.symbol == rec.symbol) >= cfg["max_open_per_pair"]:
+    distinct = {(o.signal_id if o.signal_id else -o.id): o for o in act}.values()      # a split (market + limit) entry is ONE trade
+    distinct = list(distinct)
+    if len(distinct) >= cfg["max_open"]:
+        return False, f"{len(distinct)} bridge trades already active (limit {cfg['max_open']})"
+    if not bypass_pair and sum(1 for o in distinct if o.symbol == rec.symbol) >= cfg["max_open_per_pair"]:
         return False, f"Already {cfg['max_open_per_pair']} active on {rec.symbol}"
+    if not bypass_pair:
+        ok_x, why_x = exposure.check(KNOWN.get(rec.symbol, ""), rec.direction, [(KNOWN.get(o.symbol, ""), o.direction) for o in distinct],
+                                     int(cfg.get("max_same_ccy", 2)))
+        if not ok_x:
+            return False, why_x
     if cfg["daily_loss_pct"] > 0 and _daily_pl_pct(db, user_id, get_row(db, user_id)) <= -cfg["daily_loss_pct"]:
         return False, f"Daily loss limit reached ({cfg['daily_loss_pct']:g}% of balance) - no new trades today"
     if cfg["daily_loss_r"] > 0 and _daily_r(db, user_id) <= -cfg["daily_loss_r"]:
@@ -445,10 +462,27 @@ def on_signal(db, user, rec: models.SignalRecord, age_bars: int = 0, brain: dict
         sl_dist=abs(rec.entry_price - rec.stop_loss), tp_dist=abs(rec.take_profit - rec.entry_price),
         risk_pct=cfg["risk_pct"] if cfg["lot_mode"] == "risk" else None, lots=cfg["lots"] if cfg["lot_mode"] == "fixed" else None,
         created_at=now, expires_at=now + timedelta(minutes=cfg["expire_min"]))
+    lim = limit_plan(cfg, rec) if ok else None
+    leg2 = None
+    if lim and cfg["entry_mode"] == "both":
+        # hybrid: this order is the instant leg with half the risk; a twin rests as a limit order with the other half
+        f = 0.5
+        o.risk_pct = o.risk_pct * f if o.risk_pct else None
+        o.lots = o.lots * f if o.lots else None
+        leg2 = models.BridgeOrder(
+            user_id=user.id, signal_id=rec.id, symbol=rec.symbol, broker_symbol=o.broker_symbol, direction=rec.direction, style=rec.style,
+            mode=cfg["mode"], entry=lim["price"], sl=rec.stop_loss, tp=rec.take_profit, sl_dist=lim["sl_dist"], tp_dist=lim["tp_dist"],
+            risk_pct=o.risk_pct, lots=o.lots, created_at=now, expires_at=o.expires_at, pullback=lim["pullback"], limit_min=lim["minutes"])
+        lim = None
+    if lim:
+        o.entry, o.sl_dist, o.tp_dist = lim["price"], lim["sl_dist"], lim["tp_dist"]
+        o.pullback, o.limit_min = lim["pullback"], lim["minutes"]
     if not ok:
         o.status, o.note = "skipped", why
     elif cfg["mode"] == "auto":
         o.status = "queued"
+        if lim:
+            o.note = f"Limit entry: waits for a pullback of {lim['pullback']:.5g} (stop stays put, risk shrinks to {lim['sl_dist']:.5g})"
         if not ea_online(user.id):                                 # nobody is there to place it: say so now, not after it expired
             o.note = f"MT5 EA is offline - this order waits {cfg['expire_min']} min for it to reconnect"
             db.add(models.Alert(user_id=user.id, kind="bridge", symbol=rec.symbol, signal_id=rec.id,
@@ -458,8 +492,33 @@ def on_signal(db, user, rec: models.SignalRecord, age_bars: int = 0, brain: dict
         o.status = "awaiting"
         o.note = "Waiting for you: press Send to MT5"
     db.add(o)
+    if leg2 is not None:
+        leg2.status, leg2.note = o.status, ("Limit leg (half the risk): rests at the retest price" if o.status != "skipped" else o.note)
+        o.note = ((o.note + " | ") if o.note else "") + "Instant leg (half the risk)" if o.status != "skipped" else o.note
+        db.add(leg2)
     db.commit()
     return o
+
+
+def limit_plan(cfg: dict, rec) -> dict | None:
+    """Limit entry for a signal: the strategy's retest price (trigger-candle midpoint) with the SAME stop and target. Returns None
+    (-> a normal market order) when the option is off, the signal has no usable retest, or the pullback is not a real pullback."""
+    if cfg.get("entry_mode") not in ("limit", "both"):
+        return None
+    try:
+        rt = (json.loads(rec.plan_json or "{}") or {}).get("retest_entry") or {}
+        price = float(rt["price"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    entry, sl, tp = rec.entry_price, rec.stop_loss, rec.take_profit
+    buy = rec.direction == "BUY"
+    pull = (entry - price) if buy else (price - entry)
+    sl_dist, tp_dist = abs(price - sl), abs(tp - price)
+    if pull <= 0 or sl_dist <= 0 or (buy and not (sl < price < tp)) or (not buy and not (tp < price < sl)):
+        return None
+    step = {"1m": 1, "5m": 5, "15m": 15, "30m": 30}.get(rec.entry_interval or cfg.get("entry_tf") or "15m", 15)
+    bars = int(rt.get("valid_bars") or 6)
+    return {"price": price, "pullback": pull, "sl_dist": sl_dist, "tp_dist": tp_dist, "minutes": max(5, min(1440, bars * step))}
 
 
 def _new_order(db, user, cfg, rec_like: dict, kind: str, status: str, note: str | None, risk_factor: float = 1.0,
@@ -581,9 +640,16 @@ def act_on_order(db, user, order_id: int, action: str) -> models.BridgeOrder | N
     elif action in ("skip", "cancel"):
         if o.status in ("awaiting", "queued"):
             o.status, o.note = ("skipped", "Skipped by you") if action == "skip" else ("cancelled", "Cancelled by you")
+        elif o.status == "working" and action == "cancel":
+            o.close_requested, o.note = True, "Cancel requested - the EA removes the pending order on its next poll"
     elif action == "close":
-        if o.status in ("open", "sent"):
+        if o.status in ("open", "sent", "working"):
             o.close_requested, o.note = True, "Close requested - the EA closes it on its next poll"
+    if o.signal_id and action in ("send", "skip", "cancel") and o.status in ("queued", "skipped", "cancelled"):
+        for twin in db.query(models.BridgeOrder).filter(models.BridgeOrder.user_id == user.id, models.BridgeOrder.signal_id == o.signal_id,
+                                                        models.BridgeOrder.id != o.id, models.BridgeOrder.status == "awaiting").all():
+            twin.status, twin.note, twin.mode = o.status, o.note, o.mode            # the two legs of a split entry travel together
+            twin.expires_at = o.expires_at
     db.commit()
     return o
 
@@ -630,11 +696,11 @@ def _apply_positions(db, row, positions: list) -> None:
         return
     for o in db.query(models.BridgeOrder).filter(models.BridgeOrder.user_id == row.user_id,
                                                  models.BridgeOrder.id.in_(list(by_id)),
-                                                 models.BridgeOrder.status.in_(("sent", "open"))).all():
+                                                 models.BridgeOrder.status.in_(("sent", "working", "open"))).all():
         p = by_id[o.id]
         o.price_now, o.sl_now, o.tp_now = p.get("price"), p.get("sl") or None, p.get("tp") or None
         o.profit_now = p.get("profit")
-        if o.status == "sent" and p.get("open"):                 # the report was lost but the position exists
+        if o.status in ("sent", "working") and p.get("open"):    # the report was lost / the limit order filled but the position exists
             o.status, o.opened_at, o.fill_price = "open", o.opened_at or utcnow(), p.get("open")
             o.ticket = o.ticket or str(p.get("ticket") or "")
         risk = o.sl_dist or 0
@@ -780,7 +846,8 @@ def poll(db, row: models.BridgeSetting, account: dict | None, version: str | Non
          bars: dict | None = None, hist: str | None = None) -> str:
     """Heartbeat + work for the EA. Plain text (MQL5 has no JSON parser):
          CFG|key=value|key=value...            settings the EA must follow
-         OPEN|id|SYMBOL|BUY/SELL|entry|sl|tp|sl_dist|tp_dist|lots|risk_pct|expires_ts|ttl_seconds
+         OPEN|id|SYMBOL|BUY/SELL|entry|sl|tp|sl_dist|tp_dist|lots|risk_pct|expires_ts|ttl_seconds|pullback|limit_seconds
+                                               (pullback > 0 = v13 limit entry: the EA rests a pending order that far from the live price)
          MODIFY|id|ticket|sl|tp                move the stop / target of an open position (0 = leave)
          CLOSE|id|ticket
     The EA also sends: account, every open position, the live quote + last 1m candles of each allowed pair, the terminal's
@@ -869,7 +936,7 @@ def poll(db, row: models.BridgeSetting, account: dict | None, version: str | Non
               "price_mode={price_mode}|max_drift_r={max_drift_r}|max_spread={max_spread}|slippage={slippage}|minlot_x={minlot_x}|demo_only={demo}|"
               "comment={comment}|latest={latest}|server_offset={soff}|pairs={pairs}").format(
         mode=cfg["mode"], magic=cfg["magic"], lot_mode=cfg["lot_mode"], risk_pct=_f(cfg["risk_pct"]), lots=_f(cfg["lots"]),
-        max_lots=_f(cfg["max_lots"]), be_at_r=_f(cfg["be_at_r"]), price_mode=cfg["price_mode"], max_drift_r=_f(cfg["max_drift_r"]),
+        max_lots=_f(cfg["max_lots"]), be_at_r=_f(0 if cfg.get("exit_mode", "smart") == "smart" else cfg["be_at_r"]), price_mode=cfg["price_mode"], max_drift_r=_f(cfg["max_drift_r"]),
         max_spread=cfg["max_spread_pts"], slippage=cfg["slippage_pts"], minlot_x=_f(cfg["minlot_x"]), demo=1 if cfg["demo_only"] else 0,
         comment=cfg["comment"].replace("|", " "), latest=EA_VERSION, soff=_f(off if off is not None else 0),
         pairs=",".join(broker_symbol(cfg, x) for x in cfg["pairs"]))]
@@ -884,7 +951,7 @@ def poll(db, row: models.BridgeSetting, account: dict | None, version: str | Non
                     continue                                   # the EA already has it (it de-duplicates by id anyway)
                 why = None
                 try:
-                    why = _drift_reason(o, cfg) if (o.status == "queued" and (o.kind or "signal") != "early") else None
+                    why = _drift_reason(o, cfg) if (o.status == "queued" and (o.kind or "signal") != "early" and not o.pullback) else None
                 except Exception:  # noqa: BLE001 - a guard must never stop an order
                     log.exception("drift guard failed")
                 if why:
@@ -894,16 +961,16 @@ def poll(db, row: models.BridgeSetting, account: dict | None, version: str | Non
                     continue
                 o.status, o.sent_at, o.delivered = "sent", now, (o.delivered or 0) + 1
                 ttl = max(5, int((o.expires_at - now).total_seconds())) if o.expires_at else 600      # seconds left, so the EA needs no clock
-                out.append("OPEN|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}".format(
+                out.append("OPEN|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}".format(
                     o.id, o.broker_symbol, o.direction, _f(o.entry), _f(o.sl), _f(o.tp), _f(o.sl_dist), _f(o.tp_dist), _f(o.lots or 0),
-                    _f(o.risk_pct or 0), _ts(o.expires_at) or 0, ttl))
+                    _f(o.risk_pct or 0), _ts(o.expires_at) or 0, ttl, _f(o.pullback or 0), int((o.limit_min or 0) * 60)))
         for o in q.filter(models.BridgeOrder.status == "open", models.BridgeOrder.cmd_sl != None).all():       # noqa: E711
             if (o.cmd_tries or 0) >= 6:
                 o.cmd_sl = o.cmd_tp = None                     # the broker keeps refusing it: stop asking
                 continue
             o.cmd_tries = (o.cmd_tries or 0) + 1
             out.append(f"MODIFY|{o.id}|{o.ticket or ''}|{_f(o.cmd_sl)}|{_f(o.cmd_tp or 0)}")
-        for o in q.filter(models.BridgeOrder.status.in_(("open", "sent")), models.BridgeOrder.close_requested == True).all():   # noqa: E712
+        for o in q.filter(models.BridgeOrder.status.in_(("open", "sent", "working")), models.BridgeOrder.close_requested == True).all():   # noqa: E712
             out.append(f"CLOSE|{o.id}|{o.ticket or ''}")
         db.commit()
         lines += out                                           # only after the commit: a failed save never hands out an order twice
@@ -925,7 +992,17 @@ def report(db, row: models.BridgeSetting, body: dict) -> dict:
     ticket = str(body.get("ticket") or "") or None
     price = body.get("price")
     msg = str(body.get("error") or body.get("note") or "")[:300]
-    if ev == "open" and o.status in ("queued", "sent", "open"):
+    if ev == "working" and o.status in ("queued", "sent"):
+        o.status, o.ticket = "working", ticket or o.ticket
+        o.note = msg or "Limit order resting at the broker - waiting for the pullback"
+    elif ev == "expired" and o.status in ("working", "sent", "queued"):
+        was_cancel = bool(o.close_requested)
+        o.status, o.closed_at, o.close_requested = ("cancelled" if was_cancel else "expired"), now, False
+        o.note = "Cancelled by you" if was_cancel else (msg or "Limit order not filled in time - price never pulled back, no trade")
+        if not was_cancel:
+            db.add(models.Alert(user_id=row.user_id, kind="bridge", symbol=o.symbol, signal_id=o.signal_id,
+                                title=f"Limit not filled - {o.broker_symbol} {o.direction}", message=o.note))
+    elif ev == "open" and o.status in ("queued", "sent", "working", "open"):
         first = o.status != "open"
         o.status, o.ticket, o.opened_at = "open", ticket or o.ticket, o.opened_at or now
         o.fill_price, o.fill_lots = (float(price) if price else o.fill_price), (float(body["lots"]) if body.get("lots") else o.fill_lots)
@@ -946,7 +1023,7 @@ def report(db, row: models.BridgeSetting, body: dict) -> dict:
         o.status, o.note = "skipped", msg or "Skipped by the EA"
         db.add(models.Alert(user_id=row.user_id, kind="bridge", symbol=o.symbol, signal_id=o.signal_id,
                             title=f"EA skipped - {o.broker_symbol} {o.direction}", message=o.note))
-    elif ev == "closed" and o.status in ("open", "sent", "queued"):
+    elif ev == "closed" and o.status in ("open", "sent", "queued", "working"):
         o.status, o.closed_at = "closed", now
         o.close_price = float(price) if price else o.close_price
         o.profit = float(body["profit"]) if body.get("profit") is not None else o.profit

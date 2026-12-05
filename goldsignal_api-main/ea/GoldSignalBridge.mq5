@@ -38,7 +38,7 @@
 
 #include <Trade\Trade.mqh>
 
-#define GS_VERSION "2.4"
+#define GS_VERSION "2.5"
 
 input string InpToken            = "__TOKEN__";     // Bridge token (already filled in by the app)
 input string InpApiUrl           = "__API_URL__";   // Your GoldSignal backend address
@@ -506,6 +506,8 @@ bool ExecuteOpen(string &p[])
    double lotsAsked = StringToDouble(p[9]);
    double riskPct   = StringToDouble(p[10]);
    long   expires   = StringToInteger(p[11]);
+   double pullback  = ArraySize(p) > 13 ? StringToDouble(p[13]) : 0.0;     // v2.5: > 0 = limit entry (rest a pending order this far from the live price)
+   long   limitSec  = ArraySize(p) > 14 ? StringToInteger(p[14]) : 0;
    long   magic     = (long)CfgNum("magic", 770011);
    string doneKey   = "GSB_DONE_" + IntegerToString(id);
 
@@ -582,7 +584,28 @@ bool ExecuteOpen(string &p[])
    double price = isBuy ? ask : bid;
    double sl, tp;
    string priceMode = CfgGet("price_mode", "relative");
-   if(priceMode == "absolute")
+   double stopsLvl0 = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL) * point;
+   bool   isLimit   = (pullback > 0 && limitSec > 0);
+   double limitPx   = 0.0;
+   if(isLimit)
+   {
+      limitPx = (priceMode == "absolute") ? entry : (isBuy ? price - pullback : price + pullback);
+      limitPx = NormalizeDouble(limitPx, digits);
+      bool farEnough = isBuy ? (limitPx <= price - MathMax(stopsLvl0, point)) : (limitPx >= price + MathMax(stopsLvl0, point));
+      if(!farEnough)                                  // the retest price is already (nearly) here: take the market instead, same stop and target as the signal
+      {
+         isLimit = false;
+         slDist += pullback;
+         tpDist = MathMax(point, tpDist - pullback);
+      }
+   }
+   if(isLimit)
+   {
+      sl = isBuy ? limitPx - slDist : limitPx + slDist;
+      tp = isBuy ? limitPx + tpDist : limitPx - tpDist;
+      price = limitPx;                                // sizing, margin and stop checks all use the price the order will fill at
+   }
+   else if(priceMode == "absolute")
    {
       double driftR = CfgNum("max_drift_r", 0.5);
       if(slDist > 0 && MathAbs(price - entry) > driftR * slDist)
@@ -669,6 +692,36 @@ bool ExecuteOpen(string &p[])
    g_trade.SetExpertMagicNumber((ulong)magic);
    g_trade.SetDeviationInPoints((ulong)CfgNum("slippage", 30));
    g_trade.SetTypeFillingBySymbol(sym);
+   if(isLimit)
+   {
+      datetime exp = TimeTradeServer() + (datetime)limitSec;
+      bool okL = isBuy ? g_trade.BuyLimit(lots, limitPx, sym, sl, tp, ORDER_TIME_SPECIFIED, exp, comment)
+                       : g_trade.SellLimit(lots, limitPx, sym, sl, tp, ORDER_TIME_SPECIFIED, exp, comment);
+      if(!okL)                                        // some brokers refuse expiring orders: rest it as GTC, the EA cancels it itself
+         okL = isBuy ? g_trade.BuyLimit(lots, limitPx, sym, sl, tp, ORDER_TIME_GTC, 0, comment)
+                     : g_trade.SellLimit(lots, limitPx, sym, sl, tp, ORDER_TIME_GTC, 0, comment);
+      uint rcl = g_trade.ResultRetcode();
+      if(okL && (rcl == TRADE_RETCODE_DONE || rcl == TRADE_RETCODE_PLACED))
+      {
+         GlobalVariableSet(doneKey, (double)TimeCurrent());
+         ulong ot = g_trade.ResultOrder();
+         GlobalVariableSet("GSB_WORK_" + IntegerToString(id), (double)ot);
+         GlobalVariableSet("GSB_WDL_" + IntegerToString(id), (double)TimeLocal() + (double)limitSec);
+         Report(id, "working", ot, limitPx, lots, 0, "Limit order resting at " + DoubleToString(limitPx, digits) + " (" + DoubleToString(pullback, digits) + " better than the live price) for up to " + IntegerToString((long)(limitSec / 60)) + " min");
+         g_status = "limit " + sym + " " + p[3] + " @ " + DoubleToString(limitPx, digits);
+         return true;
+      }
+      if(rcl == TRADE_RETCODE_REQUOTE || rcl == TRADE_RETCODE_PRICE_CHANGED || rcl == TRADE_RETCODE_PRICE_OFF ||
+         rcl == TRADE_RETCODE_TIMEOUT || rcl == TRADE_RETCODE_CONNECTION || rcl == TRADE_RETCODE_TOO_MANY_REQUESTS ||
+         rcl == TRADE_RETCODE_MARKET_CLOSED)
+      {
+         g_status = sym + ": " + g_trade.ResultRetcodeDescription() + " - will retry";
+         return false;
+      }
+      Report(id, "reject", 0, 0, 0, 0, g_trade.ResultRetcodeDescription() + " (limit order, code " + IntegerToString((long)rcl) + ")");
+      GlobalVariableSet(doneKey, (double)TimeCurrent());
+      return true;
+   }
    bool ok = isBuy ? g_trade.Buy(lots, sym, 0.0, sl, tp, comment) : g_trade.Sell(lots, sym, 0.0, sl, tp, comment);
    uint rc = g_trade.ResultRetcode();
    if(ok && (rc == TRADE_RETCODE_DONE || rc == TRADE_RETCODE_PLACED || rc == TRADE_RETCODE_DONE_PARTIAL))
@@ -704,9 +757,61 @@ void ExecuteClose(string &p[])
    long magic = (long)CfgNum("magic", 770011);
    ulong tk = FindPositionByTag(id, magic);
    if(tk == 0)
-      return;
+   {
+      string wk = "GSB_WORK_" + IntegerToString(id);       // a resting limit order: Cancel removes it
+      if(GlobalVariableCheck(wk))
+      {
+         ulong ot = (ulong)GlobalVariableGet(wk);
+         g_trade.SetExpertMagicNumber((ulong)magic);
+         if(OrderSelect(ot))
+            g_trade.OrderDelete(ot);
+      }
+      return;                                              // CheckWorking reports it
+   }
    g_trade.SetExpertMagicNumber((ulong)magic);
    g_trade.PositionClose(tk);
+}
+
+//+------------------------------------------------------------------+
+//| resting limit orders: fill -> open report, expiry / cancel        |
+//+------------------------------------------------------------------+
+void CheckWorking()
+{
+   long magic = (long)CfgNum("magic", 770011);
+   int total = GlobalVariablesTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      string nm = GlobalVariableName(i);
+      if(StringFind(nm, "GSB_WORK_") != 0)
+         continue;
+      long id = StringToInteger(StringSubstr(nm, 9));
+      ulong ot = (ulong)GlobalVariableGet(nm);
+      string sid = IntegerToString(id);
+      if(OrderSelect(ot))                                  // still resting
+      {
+         if(GlobalVariableCheck("GSB_WDL_" + sid) && (double)TimeLocal() > GlobalVariableGet("GSB_WDL_" + sid))
+            g_trade.OrderDelete(ot);                       // our own timeout (also covers brokers without expiring orders)
+         continue;
+      }
+      ulong pos = FindPositionByTag(id, magic);
+      if(pos == 0 && HistoryOrderSelect(ot) && (ENUM_ORDER_STATE)HistoryOrderGetInteger(ot, ORDER_STATE) == ORDER_STATE_FILLED)
+         pos = (ulong)HistoryOrderGetInteger(ot, ORDER_POSITION_ID);          // filled and already closed again: CheckClosed reports the result
+      if(pos > 0)
+      {
+         double px = 0.0, vol = 0.0;
+         if(PositionSelectByTicket(pos))
+         {
+            px = PositionGetDouble(POSITION_PRICE_OPEN);
+            vol = PositionGetDouble(POSITION_VOLUME);
+         }
+         TrackAdd(id, pos);
+         Report(id, "open", pos, px, vol, 0, "");
+      }
+      else
+         Report(id, "expired", 0, 0, 0, 0, "");
+      GlobalVariableDel(nm);
+      GlobalVariableDel("GSB_WDL_" + sid);
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -1234,6 +1339,7 @@ void OnTimer()
       g_lastHouseMs = now;
       ProcessPending();                                 // an order that could not be placed yet is retried every second
       ManageBreakEven();
+      CheckWorking();
       CheckClosed();
       ShowStatus();
    }

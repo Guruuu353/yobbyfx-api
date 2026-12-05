@@ -6,7 +6,8 @@ import pandas as pd
 from app import autopilot, live_feed
 
 CFG = {"early_min_pct": 80, "early_min_brain": 55, "flip_close_pct": 85, "fade_pct": 30, "early_ttl_bars": 3,
-       "trail_start_r": 1.5, "trail_gap_r": 1.0, "news_action": "breakeven", "news_guard_min": 5}
+       "trail_start_r": 1.5, "trail_gap_r": 1.0, "news_action": "breakeven", "news_guard_min": 5,
+       "early_strict": False, "exit_mode": "classic"}      # these tests pin the v12 behaviour; v13 behaviour is in test_v13.py
 
 
 def _side(**kw):

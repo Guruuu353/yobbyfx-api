@@ -112,15 +112,18 @@ def track_open(db: Session, user: models.User) -> tuple[list[models.SignalRecord
         td = _trade_dict(rec)
         t = df.index.as_unit("s").asi8
         st = trades.replay(td, t, df["Open"].to_numpy(float), df["High"].to_numpy(float), df["Low"].to_numpy(float),
-                           df["Close"].to_numpy(float), be_at=1.0)
+                           df["Close"].to_numpy(float), be_at=1.0, mgmt=settings_mod.mgmt())
         price = float(df["Close"].iloc[-1])
         was_be = bool(rec.be_moved)
         rec.max_r, rec.min_r, rec.be_moved, rec.current_sl = st["max_r"], st["min_r"], st["be_moved"], st["current_sl"]
         events = _jload(rec.events_json, [])
         known = {(e.get("ts"), e.get("kind")) for e in events}
+        fresh_trail = []
         for e in st["events"]:
             if (e["ts"], e["kind"]) not in known:
                 events.append(e)
+                if e["kind"] == "trail":
+                    fresh_trail.append(e)
         age_h = (now - rec.created_at).total_seconds() / 3600
 
         if st["status"] in ("won", "lost", "breakeven"):
@@ -129,9 +132,12 @@ def track_open(db: Session, user: models.User) -> tuple[list[models.SignalRecord
             win = st["status"] == "won"
             be = st["status"] == "breakeven"
             sign = "+" if (st["result_r"] or 0) > 0 else ""
+            trailed = st.get("exit_kind") == "trail"
             db.add(models.Alert(
                 user_id=user.id, kind="win" if win else ("info" if be else "loss"), symbol=rec.symbol, signal_id=rec.id,
-                title=(f"TAKE PROFIT - {rec.symbol} {rec.direction}" if win else
+                title=(f"TAKE PROFIT - {rec.symbol} {rec.direction}" if win and not trailed else
+                       f"TRAILING STOP (profit locked) - {rec.symbol} {rec.direction}" if win else
+                       f"PROTECTIVE STOP ({st['result_r']:+.2f}R) - {rec.symbol} {rec.direction}" if be and trailed else
                        f"BREAKEVEN exit - {rec.symbol} {rec.direction}" if be else f"STOP LOSS - {rec.symbol} {rec.direction}"),
                 message=f"{rec.direction} from {rec.entry_price:.5g} closed at {rec.outcome_price:.5g} ({sign}{st['result_r']}R)"))
             closed.append(rec)
@@ -147,7 +153,10 @@ def track_open(db: Session, user: models.User) -> tuple[list[models.SignalRecord
             ctx = trade_context(rec.symbol, rec.entry_interval or "15m", rec.direction)
             ctx["age_hours"] = age_h
             h = trades.assess(td, st, m, ctx)
-            if st["be_moved"] and not was_be:
+            for e in fresh_trail[-1:]:                           # smart exits: tell the user where the stop is NOW (only the newest)
+                db.add(models.Alert(user_id=user.id, kind="update", symbol=rec.symbol, signal_id=rec.id,
+                                    title=f"Move your stop - {rec.symbol} {rec.direction}", message=e["text"]))
+            if st["be_moved"] and not was_be and settings_mod.mgmt().get("mode") != "smart":
                 db.add(models.Alert(user_id=user.id, kind="update", symbol=rec.symbol, signal_id=rec.id,
                                     title=f"Stop to breakeven - {rec.symbol} {rec.direction}",
                                     message=f"+1R reached. Move your stop to the entry {rec.entry_price:.5g}; the trade can no longer lose."))
@@ -218,6 +227,8 @@ def _make_cfg(style: str, rr: float, min_agreement: float, sessions_only: bool, 
                      breakeven_at_r=breakeven_at_r, style=style, news_windows=tuple(news_windows), spread=spread,
                      amd_mode=settings_mod.engine_prefs()["amd"], quality=settings_mod.engine_prefs()["quality"],
                      daily_stop=settings_mod.engine_prefs()["daily_stop"], smc=settings_mod.engine_prefs()["smc"],
+                     precision=settings_mod.engine_prefs()["precision"], rr_mode=settings_mod.engine_prefs()["rr_mode"],
+                     rr_min=settings_mod.engine_prefs()["rr_min"], rr_max=settings_mod.engine_prefs()["rr_max"],
                      **strat.engine_flags(style, sens))
 
 
@@ -226,7 +237,7 @@ def _plan_json(sig: dict) -> str:
         "bias_4h": sig.get("bias_4h"), "bias_1h": sig.get("bias_1h"), "zone": sig.get("zone"),
         "confirmations": sig.get("confirmations"), "pattern": (sig.get("pattern") or {}).get("label"),
         "tp_reason": sig.get("tp_reason"), "reward_r": sig.get("reward_r"), "style": sig.get("style"),
-        "highlights": sig.get("highlights"), "retest_entry": sig.get("retest_entry")}, default=str)
+        "highlights": sig.get("highlights"), "retest_entry": sig.get("retest_entry"), "reentry_of": sig.get("reentry_of")}, default=str)
 
 
 def _state(db: Session, user: models.User, symbol: str, interval: str, style: str) -> models.ScanState:
@@ -249,7 +260,41 @@ def _peek_outcome(symbol: str, cand: dict, step: int) -> dict | None:
     td = {"direction": cand["direction"], "entry": cand["entry_price"], "sl": cand["stop_loss"],
           "tp": cand["take_profit"], "start_ts": int(cand["candle_ts"]) + step}
     return trades.replay(td, df.index.as_unit("s").asi8, df["Open"].to_numpy(float), df["High"].to_numpy(float),
-                         df["Low"].to_numpy(float), df["Close"].to_numpy(float), be_at=1.0)
+                         df["Low"].to_numpy(float), df["Close"].to_numpy(float), be_at=1.0, mgmt=settings_mod.mgmt())
+
+
+def _reentry_candidate(db: Session, user: models.User, symbol: str, entry_interval: str, style: str, c_: strat.Cfg, ctx: tuple,
+                       de, levels: list, sess_mask, news_blocked: bool) -> dict | None:
+    """One second chance for a trade that was stopped out by a raid (see reentry.py). Looks only at stops that happened within the
+    last ~16 candles of this pair and style, and never re-enters the same stopped trade twice, nor a re-entry itself."""
+    from .. import reentry as re_mod
+    step = INTERVAL_SECONDS[entry_interval]
+    since = utcnow() - timedelta(seconds=(re_mod.window_bars(step) + 2) * step)
+    recent = db.query(models.SignalRecord).filter(
+        models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
+        models.SignalRecord.created_at >= utcnow() - timedelta(days=2)).order_by(desc(models.SignalRecord.created_at)).limit(40).all()
+    used = {(_jload(r_.plan_json, {}) or {}).get("reentry_of") for r_ in recent}
+    be = Bars(de.tail(400))
+    i = be.n - 1
+    if i < 30:
+        return None
+    for rec in recent:
+        if rec.status != "lost" or rec.closed_at is None or rec.closed_at < since or rec.id in used:
+            continue
+        if (rec.style or "swing") != style or (_jload(rec.plan_json, {}) or {}).get("reentry_of"):
+            continue
+        if (rec.result_r if rec.result_r is not None else -1.0) > -0.9:        # only a real stop-out, not a protective / trailing exit
+            continue
+        lost = {"direction": rec.direction, "entry": rec.entry_price, "sl": rec.stop_loss, "agreement": rec.agreement, "grade": rec.grade,
+                "style": style, "exit_ts": int(rec.closed_at.replace(tzinfo=timezone.utc).timestamp())}
+        rc = re_mod.check(lost, be, i, c_, ctx[0], ctx[1], levels, bool(sess_mask[-1]), news_blocked)
+        if rc is None:
+            continue
+        rc.update(entry_price=rc["entry"], confidence=rc["agreement"] / 100.0, bias_4h=strat.bias_name(ctx[0].trend),
+                  bias_1h=strat.bias_name(ctx[1].trend), reason=rc["headline"], reentry_of=rec.id, age_bars=0, moved_r=0.0,
+                  highlights=[rc["headline"]], retest_entry=None)
+        return rc
+    return None
 
 
 def _record(db: Session, user: models.User, symbol: str, entry_interval: str, cand: dict, sess_label: str,
@@ -519,6 +564,16 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
                     log.exception("scan state failed")
                     db.rollback()
 
+            if settings_mod.engine_prefs().get("reentry", True):
+                for style, c_ in [("swing", cfg)] + ([("scalp", scfg)] if scalp else []):
+                    try:
+                        rc = _reentry_candidate(db, user, symbol, entry_interval, style, c_, ctx, de, levels, sess_mask, cur_w is not None)
+                        if rc is not None and (style, rc["candle_ts"]) not in cands:
+                            cands[(style, rc["candle_ts"])] = rc
+                    except Exception:  # noqa: BLE001 - a second chance is a bonus, it must never break the scan
+                        log.exception("re-entry check failed")
+                        db.rollback()
+
             for (style, ts_), cand in sorted(cands.items(), key=lambda kv: kv[0][1]):
                 if db.query(models.SignalRecord.id).filter(
                         models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
@@ -537,7 +592,7 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
                         [{"direction": r_.direction, "entry": r_.entry_price, "plan": _jload(r_.plan_json, {})} for r_ in running],
                         {"direction": cand["direction"], "entry": cand["entry_price"], "sl": cand["stop_loss"], "zone": cand.get("zone")},
                         MAX_OPEN_PER_SYMBOL)
-                    if ok:
+                    if ok and not cand.get("reentry"):
                         cool = strat._tf_scale(step, strat.Cfg.cooldown_bars) * step
                         lost = db.query(models.SignalRecord).filter(
                             models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
@@ -731,9 +786,8 @@ def replay_signals(
     spread_ = round(float(df["Close"].iloc[-1]) * 0.0001, 6)
     for st_ in (["swing", "scalp"] if style == "both" else [style]):
         res = bt.run_backtest(sub, entry_interval, rr, min_agreement, sessions_only, symbol, df1, 1.0, style=st_,
-                              max_open=3 if st_ == "swing" else 2, fill="close", collect_previews=True, sens=sens, amd_mode=settings_mod.engine_prefs()["amd"], quality=settings_mod.engine_prefs()["quality"],
-                              daily_stop=settings_mod.engine_prefs()["daily_stop"], smc=settings_mod.engine_prefs()["smc"],
-                              news_windows=nwin, spread=spread_)
+                              max_open=3 if st_ == "swing" else 2, fill="close", collect_previews=True, sens=sens,
+                              news_windows=nwin, spread=spread_, **settings_mod.engine_kwargs())
         sig_out += [_slim_trade(t, st_) for t in res["trades"] if t["entry_ts"] >= from_ts]
         prev_out += [{**p_, "style": st_} for p_ in res.get("previews", []) if p_["ts"] >= from_ts]
         summaries[st_] = {k: res[k] for k in ("total_trades", "wins", "losses", "breakevens", "win_rate", "net_r", "avg_r")}

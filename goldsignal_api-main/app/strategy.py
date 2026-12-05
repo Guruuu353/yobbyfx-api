@@ -160,6 +160,17 @@ class Cfg:
     weak_patterns: bool = False      # thrust / star / piercing-dark-cloud triggers lost ~0.5R each on every pair and half-year. False = not trigger candles
     scalp_htf_killzone: bool = True  # v10: a scalp that fights the 4H must fire inside a London / New York kill zone (False = old behaviour)
     max_trigger_atr: float = 3.0 # a trigger candle with a body larger than this many ATR is a climax / news bar: do not chase it
+    # ---- v13: accuracy + dynamic reward
+    # precision: off = v12 rules | on = + opposing-zone lockout, structural (not just RSI/MACD) backing, overlap-chop gate
+    #            strict = on + a displacement candle that left a fair value gap (sweep -> displacement -> FVG) is mandatory
+    precision: str = "on"
+    opp_pad_atr: float = 0.35    # BUY inside / this many 1H ATR below an unbroken supply zone (SELL: demand) is refused
+    chop_overlap: float = 0.62   # mean candle-range overlap over the last 12 bars above this AND little net travel = chop
+    # rr_mode auto: `rr` is only the PREFERRED reward. The target is the nearest real wall that is >= rr_min R away and is
+    # allowed to run up to rr_max R when the path is clear; with no wall in range `rr` is used. fixed = the old cap at `rr`.
+    rr_mode: str = "auto"
+    rr_min: float = 1.5
+    rr_max: float = 5.0
 
 
 def engine_flags(style: str = "swing", sens: str = "normal") -> dict:
@@ -379,7 +390,7 @@ def _add(checks: list, key, label, step, ok, detail, weight, gate=False, tf=None
 
 
 def realistic_target(h1: "H1Ctx", h4: "H4Ctx", d: int, price: float, risk: float, rr: float,
-                     levels: list[dict], min_room: float = 1.0) -> tuple[float, str]:
+                     levels: list[dict], min_room: float = 1.0, cap_r: float | None = None) -> tuple[float, str]:
     """Aim the take-profit at the nearest REAL opposing level ahead of price (1H zone/pool first, then
     4H zone/pool, then a daily/weekly key level) instead of a blind R-multiple.
 
@@ -414,7 +425,41 @@ def realistic_target(h1: "H1Ctx", h4: "H4Ctx", d: int, price: float, risk: float
     dist, name = min(viable, key=lambda x: x[0])
     if dist < min_room * risk:
         return dist, f"blocked: {name} is only {dist / risk:.1f}R away"
-    return min(dist, blind), name
+    return min(dist, (cap_r * risk) if cap_r else blind), name
+
+
+def _overlap_chop(be: Bars, i: int, look: int = 12) -> tuple[float, float]:
+    """(mean overlap of consecutive candle ranges, efficiency) over the last `look` bars. High overlap + low efficiency = the
+    stacked, conflicting-trigger mess that sits inside a consolidation."""
+    if i < look + 1:
+        return 0.0, 1.0
+    h, l, c = be.h[i - look:i + 1], be.l[i - look:i + 1], be.c[i - look:i + 1]
+    inter = np.minimum(h[1:], h[:-1]) - np.maximum(l[1:], l[:-1])
+    union = np.maximum(h[1:], h[:-1]) - np.minimum(l[1:], l[:-1])
+    ov = float(np.mean(np.clip(inter, 0, None) / np.where(union > 0, union, 1.0)))
+    path = float(np.abs(np.diff(c)).sum())
+    return ov, (abs(float(c[-1] - c[0])) / path if path > 0 else 0.0)
+
+
+def _disp_fvg(be: Bars, i: int, d: int, look: int = 20) -> dict | None:
+    """Displacement in direction d that left a fair value gap: a candle with body >= 1.4 ATR (or >= 1.0 ATR on a 2x volume
+    spike) whose neighbours do not overlap (bullish: next low > previous high). Point-in-time (bars <= i)."""
+    for j in range(i - 1, max(1, i - look), -1):
+        a = float(be.atr[j]) or 1e-9
+        body = (float(be.c[j]) - float(be.o[j])) * d
+        if body <= 0:
+            continue
+        vol_ok = False
+        if be.has_volume and j >= 20:
+            avg = float(np.mean(be.v[j - 20:j]))
+            vol_ok = avg > 0 and float(be.v[j]) >= 2.0 * avg
+        if body < (1.0 if vol_ok else 1.4) * a:
+            continue
+        if d == BULL and float(be.l[j + 1]) > float(be.h[j - 1]):
+            return {"idx": j, "lo": float(be.h[j - 1]), "hi": float(be.l[j + 1]), "vol": vol_ok}
+        if d == BEAR and float(be.h[j + 1]) < float(be.l[j - 1]):
+            return {"idx": j, "lo": float(be.h[j + 1]), "hi": float(be.l[j - 1]), "vol": vol_ok}
+    return None
 
 
 def _sub_bars(b: Bars, lo: int, hi: int) -> Bars:
@@ -706,6 +751,51 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
              f"Efficiency {er:.2f} over 40 bars" + ("" if er >= cfg.chop_min else " - price is going nowhere, setups fail here"),
              0.0, True, tf_e)
 
+    # ---- v13 precision gates (cfg.precision on / strict). Each is a hard gate, so a failed one shows up as the reason in the log.
+    disp = None
+    if cfg.precision != "off":
+        # 1) never buy into a supply zone (sell into demand): price inside it, or just below it, is where the sweep happens BEFORE the move
+        if zone_ok:
+            pad = cfg.opp_pad_atr * a_1
+            opp_t = "supply" if d == BULL else "demand"
+            hit = None
+            for z_, tag_ in [(z, "1H") for z in h1.zones] + [(z, "4H") for z in h4.zones]:
+                if z_["type"] != opp_t or z_["state"] == "broken":
+                    continue
+                if d == BULL and z_["bottom"] - pad <= price <= z_["top"]:
+                    hit = (tag_, z_)
+                elif d == BEAR and z_["bottom"] <= price <= z_["top"] + pad:
+                    hit = (tag_, z_)
+                if hit:
+                    break
+            _add(checks, "opp_zone", "Not inside / right under an opposing zone", 4, hit is None,
+                 (f"Price is {'inside' if hit[1]['bottom'] <= price <= hit[1]['top'] else 'within ' + format(cfg.opp_pad_atr, 'g') + ' ATR of'} "
+                  f"a {hit[0]} {opp_t} zone {hit[1]['bottom']:.2f}-{hit[1]['top']:.2f} - the {'buy' if d == BULL else 'sell'} runs straight into it")
+                 if hit else f"No opposing {opp_t} zone on top of price", 0.0, True, tf_e)
+        else:
+            _add(checks, "opp_zone", "Not inside / right under an opposing zone", 4, None, "Pending zone tap", 0.0, True, tf_e)
+        # 2) conflicting triggers stacked on top of each other in a tight, overlapping range = consolidation
+        ov, er12 = _overlap_chop(be, i, 12)
+        chop2 = ov >= cfg.chop_overlap and er12 < 0.25
+        _add(checks, "chop2", "Not stacked, overlapping candles (consolidation)", 4, not chop2,
+             f"Candles overlap {ov * 100:.0f}% and net travel is {er12:.2f} of the path over 12 bars - consolidation, triggers here are traps"
+             if chop2 else f"Overlap {ov * 100:.0f}%, efficiency {er12:.2f} over 12 bars", 0.0, True, tf_e)
+        # 3) the backing must be STRUCTURAL (mini BOS / liquidity sweep / post-news move / displacement+FVG), not just RSI or MACD ticking
+        disp = _disp_fvg(be, i, d, _tf_scale(cfg.entry_seconds, 20)) if pat_ok else None
+        if pat_ok:
+            sw_s = sweeps()
+            struct_ok = bool(bos is not None or sw_s["sw1"] or sw_s["sweep_e"] or pn_aligned or disp)
+            if disp:
+                conf.append("Displacement candle left a fair value gap" + (" on 2x volume" if disp["vol"] else ""))
+            _add(checks, "structure", "Structural backing: BOS / liquidity sweep / displacement + FVG", 4, struct_ok,
+                 "Mini BOS, sweep or displacement backs the trigger candle" if struct_ok else
+                 "Only indicator ticks (RSI / MACD / EMA) back the trigger - no break of structure, no sweep, no displacement", 0.0, True, tf_e)
+            if cfg.precision == "strict":
+                _add(checks, "disp", "Sweep -> displacement -> FVG is in place", 4, bool(disp),
+                     (f"Displacement through the gap {disp['lo']:.5g}-{disp['hi']:.5g}") if disp else "No displacement candle with a gap in the last bars", 0.0, True, tf_e)
+        else:
+            _add(checks, "structure", "Structural backing: BOS / liquidity sweep / displacement + FVG", 4, None, "No confirmation candle yet", 0.0, True, tf_e)
+
     # ---- momentum + volatility regime: two checks the original release had no read on at all, which
     # is exactly what let a technically-qualifying but dead/choppy candle count the same as a decisive
     # one, and let a news-spike range get graded like an ordinary one. Both non-gating (soft) - they
@@ -766,7 +856,9 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
     risk_ok = False
     tp_reason = None
     rr_used = min(cfg.rr, cfg.scalp_rr) if scalp else cfg.rr
-    room_need = min(cfg.min_room_r, 0.8 * rr_used)
+    auto_rr = cfg.rr_mode == "auto"
+    room_need = min(cfg.rr_min, rr_used) if auto_rr else min(cfg.min_room_r, 0.8 * rr_used)
+    cap_r = max(cfg.rr_max, rr_used) if auto_rr else None
     if zone_ok:
         # Below 15m, a fixed-ATR stop that's fine on 15m/30m sits so close to price that ordinary
         # noise (and real-world spread) stops the trade out before the 4H/1H thesis has had room to
@@ -784,13 +876,13 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
             sl = min(tapped["bottom"], float(be.l[seg].min())) - pad_mult * a_e
             risk = max(price - sl, floor_mult * a_e)
             sl = price - risk
-            tgt_dist, tp_reason = realistic_target(h1, h4, d, price, risk, rr_used, levels, room_need)
+            tgt_dist, tp_reason = realistic_target(h1, h4, d, price, risk, rr_used, levels, room_need, cap_r)
             tp = price + tgt_dist
         else:
             sl = max(tapped["top"], float(be.h[seg].max())) + pad_mult * a_e
             risk = max(sl - price, floor_mult * a_e)
             sl = price + risk
-            tgt_dist, tp_reason = realistic_target(h1, h4, d, price, risk, rr_used, levels, room_need)
+            tgt_dist, tp_reason = realistic_target(h1, h4, d, price, risk, rr_used, levels, room_need, cap_r)
             tp = price - tgt_dist
         entry = price
         risk_ok = risk <= 3.0 * a_1
@@ -997,6 +1089,9 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
 
     gates_ok = all(c["ok"] for c in checks if c["gate"])
     min_ag = cfg.min_agreement + (5.0 if cfg.quality == "selective" else 0.0)
+    if auto_rr and zone_ok and risk and tp is not None:
+        # a target further than the preferred reward is harder to reach: ask for a little more agreement (never less than asked)
+        min_ag += min(9.0, max(0.0, abs(tp - price) / risk - rr_used) * 3.0)
     fired = gates_ok and agreement >= min_ag
 
     # ---- status / headline
@@ -1022,7 +1117,7 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
         # trigger candle) - say THAT, not "low agreement" (the old text blamed the score even when the score was fine)
         bad = next(c for c in checks if c["gate"] and not c["ok"])
         status = {"extension": "stretched", "confluence": "needs_confirmation", "room": "no_room", "news": "news", "cost": "blocked", "amd": "amd_against", "smc_quality": "weak_zone", "killzone": "blocked", "exhaustion": "stretched",
-                  "chop": "choppy"}.get(bad["key"], "blocked")
+                  "chop": "choppy", "chop2": "choppy", "opp_zone": "opposing_zone", "structure": "needs_confirmation", "disp": "needs_confirmation"}.get(bad["key"], "blocked")
         head = f"Trigger present but blocked: {bad['detail']}"
     elif not fired:
         status, head = "low_agreement", f"Trigger present but agreement {agreement:.1f}% < {min_ag:.1f}% minimum"
@@ -1071,7 +1166,7 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
         "gates_ok": gates_ok, "checks": checks, "entry": entry if zone_ok else None,
         "stop_loss": sl if zone_ok else None, "take_profit": tp if zone_ok else None,
         "risk": risk if zone_ok else None, "rr": rr_used,
-        "tp_reason": tp_reason, "reward_r": round(abs(tp - price) / risk, 2) if (zone_ok and risk) else None,
+        "tp_reason": tp_reason, "reward_r": round(abs(tp - price) / risk, 2) if (zone_ok and risk) else None, "rr_mode": cfg.rr_mode,
         "breakeven_at_r": cfg.breakeven_at_r, "breakeven_price": breakeven_price,
         "style": cfg.style, "trade_type": f"{'Scalp' if scalp else 'Swing'} {'BUY' if d == BULL else 'SELL'}" if bias_ok else None,
         "confirmations": conf, "confirm_count": len(conf), "confirm_needed": need,
