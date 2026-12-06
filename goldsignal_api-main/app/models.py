@@ -288,3 +288,19 @@ class BridgeOrder(Base):
     # --- v13: limit entry (auto-migrated). pullback = how far below (BUY) / above (SELL) the live price the limit order sits.
     pullback = Column(Float, nullable=True)
     limit_min = Column(Integer, nullable=True)            # minutes the limit order may wait for a fill
+
+
+class BrainLesson(Base):
+    """v14: what the brain learned from a backtest of the STORED candles of one pair ("Teach from history"). Compact training rows
+    (features + R, no prices) so the brain has hundreds of examples before the live signals have piled up."""
+    __tablename__ = "brain_lessons"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    symbol = Column(String, index=True)
+    interval = Column(String, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    days = Column(Float, nullable=True)
+    n = Column(Integer, default=0)
+    net_r = Column(Float, nullable=True)
+    rows_json = Column(Text, nullable=True)

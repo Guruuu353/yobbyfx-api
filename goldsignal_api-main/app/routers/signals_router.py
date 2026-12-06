@@ -237,7 +237,9 @@ def _plan_json(sig: dict) -> str:
         "bias_4h": sig.get("bias_4h"), "bias_1h": sig.get("bias_1h"), "zone": sig.get("zone"),
         "confirmations": sig.get("confirmations"), "pattern": (sig.get("pattern") or {}).get("label"),
         "tp_reason": sig.get("tp_reason"), "reward_r": sig.get("reward_r"), "style": sig.get("style"),
-        "highlights": sig.get("highlights"), "retest_entry": sig.get("retest_entry"), "reentry_of": sig.get("reentry_of")}, default=str)
+        "highlights": sig.get("highlights"), "retest_entry": sig.get("retest_entry"), "reentry_of": sig.get("reentry_of"),
+        "vol_ratio": round(float((sig.get("volatility") or {}).get("ratio")), 3) if (sig.get("volatility") or {}).get("ratio") is not None else None},
+        default=str)
 
 
 def _state(db: Session, user: models.User, symbol: str, interval: str, style: str) -> models.ScanState:

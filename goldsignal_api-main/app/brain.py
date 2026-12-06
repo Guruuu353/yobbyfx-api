@@ -31,6 +31,8 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 
 from . import confirm as cf
+from . import learn as learn_mod
+from . import learn_db
 from . import models
 from . import news as news_mod
 from . import strategy as strat
@@ -43,11 +45,12 @@ STAGE_W = {"trend": 15, "zone": 25, "candle": 20, "confirm": 20, "session": 7, "
 STAGE_LABEL = {"trend": "Trend", "zone": "Zone", "candle": "Candle", "confirm": "Confirm", "session": "Session",
                "news": "News", "room": "Room"}
 # factor weights for the brain score (sum = 100)
-FACTOR_W = {"trend": 17, "zone": 15, "candle": 14, "confirm": 14, "momentum": 8, "timing": 8, "news": 8,
-            "memory": 11, "track": 5}
+FACTOR_W = {"trend": 14, "zone": 14, "candle": 13, "confirm": 14, "momentum": 7, "timing": 8, "news": 7,
+            "memory": 10, "track": 5, "learned": 8}
 FACTOR_LABEL = {"trend": "Trend (4H / 1H / entry EMAs)", "zone": "Structure - 1H zone", "candle": "Trigger candle",
                 "confirm": "Confirmations", "momentum": "Momentum", "timing": "Session / kill zone",
-                "news": "Fundamentals (news)", "memory": "Pattern memory", "track": "Your track record"}
+                "news": "Fundamentals (news)", "memory": "Pattern memory", "track": "Your track record",
+                "learned": "What the brain learned from finished trades"}
 HORIZON_BARS = 12            # pattern memory: how long a past trigger gets to reach its target
 MEM_TARGET_ATR, MEM_STOP_ATR = 1.5, 1.0
 # Pattern memory learns from EVERY stored candle of the pair / timeframe (the old build only looked at the newest 2000).
@@ -354,6 +357,14 @@ def _confirm_items(be: Bars, i: int, d: int, cfg, h1) -> list[dict]:
 
 
 # ------------------------------------------------------------------------------------------ main
+def _learning_note(m: dict | None, vol_ratio) -> dict:
+    """One line for the panel header: how much the brain has to learn from."""
+    if not m:
+        return {"n": 0, "live": 0, "hist": 0, "vol_bucket": learn_mod.vol_bucket(vol_ratio), "vol_ratio": None if vol_ratio is None else round(float(vol_ratio), 2)}
+    return {"n": round(m["n"]), "live": m["live"], "hist": m["hist"], "base_rate": round(100 * m["base_rate"]), "avg_r": round(m["sum_r"] / m["n"], 2) if m["n"] else 0.0,
+            "vol_bucket": learn_mod.vol_bucket(vol_ratio), "vol_ratio": None if vol_ratio is None else round(float(vol_ratio), 2)}
+
+
 def build_brain(db, user, symbol: str, sig: dict, scalp_sig: dict | None, ctx: tuple, de, cfg, price: float, levels: list,
                 futures: bool, forming_bar: dict | None, sess: dict | None, now_ts: int | None = None) -> dict:
     """Assemble the brain read for one pair / entry timeframe. `de` = closed entry-timeframe candles (DataFrame)."""
@@ -401,6 +412,13 @@ def build_brain(db, user, symbol: str, sig: dict, scalp_sig: dict | None, ctx: t
         open_ts = t + step
         f_open = {"o": forming_bar["Open"], "h": forming_bar["High"], "l": forming_bar["Low"], "c": forming_bar["Close"],
                   "open_ts": open_ts, "remaining_sec": max(0, step - (now - open_ts)), "elapsed_sec": max(0, now - open_ts), "step": step}
+
+    vreg = strat._volatility_regime(be, i)
+    vol_ratio = vreg["ratio"] if vreg else None
+    try:
+        lmodel, _lrows = learn_db.get_model(db, user, symbol)
+    except Exception:  # noqa: BLE001 - advisory
+        lmodel = None
 
     sides: dict[str, dict] = {}
     for dd in (BULL, BEAR):
@@ -574,6 +592,21 @@ def build_brain(db, user, symbol: str, sig: dict, scalp_sig: dict | None, ctx: t
             {"key": "track", "score": trk["score"],
              "detail": (f"{trk['wins']}W / {trk['losses']}L on {symbol} {name} in {trk['days']} days ({trk['net_r']:+.1f}R)" if trk["n"] else "no closed signals on this pair / direction yet")},
         ]
+        # ---- what the brain has LEARNED from finished trades that looked like this one
+        fsig = fired[name][1] if name in fired else None
+        lf = learn_mod.feature_keys(direction=name, session=kill or ((sess or {}).get("label") if sess_ok else None),
+                                    pattern=(closed_pat or fpat or any_pat or {}).get("label") if (closed_pat or fpat or any_pat) else None,
+                                    zone=zinfo, with_trend=(True if with_trend else False if counter else None), vol_ratio=vol_ratio,
+                                    grade=(fsig or {}).get("grade"), agreement=(fsig or {}).get("agreement"),
+                                    style=fired[name][0] if fsig else None, checks=(fsig or {}).get("checks"))
+        pl_ = plan.get("plan") or {}
+        expect = learn_mod.expect(lmodel, lf, entry=pl_.get("entry") or price, stop=pl_.get("stop"), target=pl_.get("target"),
+                                  direction=name, vol_ratio=vol_ratio)
+        if expect.get("ready"):
+            s_learn = _clip(0.5 + 1.2 * (expect["p_win"] - expect["base_rate"]) / 100.0 + 0.3 * _clip(expect["exp_r"], -0.5, 0.5))
+            factors.append({"key": "learned", "score": s_learn, "detail": expect["headline"]})
+        else:
+            factors.append({"key": "learned", "score": 0.5, "detail": expect["headline"]})
         for f_ in factors:
             f_["label"], f_["weight"] = FACTOR_LABEL[f_["key"]], FACTOR_W[f_["key"]]
             f_["score"] = round(float(f_["score"]), 3)
@@ -588,7 +621,7 @@ def build_brain(db, user, symbol: str, sig: dict, scalp_sig: dict | None, ctx: t
             "pattern": {"closed": closed_pat["label"] if closed_pat else None, "forming": fpat["label"] if fpat else None,
                         "any": any_pat["label"] if any_pat else None},
             "confirm": {"have": have, "need": need, "items": items}, "approval": ap,
-            "factors": factors, "brain_score": brain_score, "memory": mem, "track": trk,
+            "factors": factors, "brain_score": brain_score, "memory": mem, "track": trk, "expect": expect,
             "caution": ("Counter-trend: scalps that fight the 4H lost about -0.32R per trade on real candles (README v11). Treat as an at-your-own-risk scalp."
                         if counter else None),
         }
@@ -670,7 +703,8 @@ def build_brain(db, user, symbol: str, sig: dict, scalp_sig: dict | None, ctx: t
         "sigma_bar": outlook.get("sigma_bar"), "sides": sides, "lead": lead, "lean": {"side": lean, "buy_pct": lean_pct, "sell_pct": 100 - lean_pct,
                                                                                         "buy_score": b_s, "sell_score": s_s},
         "perfect": perfect, "shifts": shifts, "shift_key": "|".join(s_["key"] for s_ in shifts),
-        "fundamentals": fund, "trend": trend_ctx, "kill_zone": kill, "session_open": sess_ok,
+        "fundamentals": fund, "trend": trend_ctx, "kill_zone": kill, "learning": _learning_note(lmodel, vol_ratio),
+ "session_open": sess_ok,
         "forming": f_open, "candles": candles, "recent_patterns": recent,
         "memory_ready": tabs is not None, "memory_info": mem_info,
         "disclaimer": ("Percentages are readiness / confidence scores for the setup, not a probability of profit. The entry rules are not proven "

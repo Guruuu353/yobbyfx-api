@@ -1033,3 +1033,113 @@ def report(db, row: models.BridgeSetting, body: dict) -> dict:
                             message=f"Closed at {o.close_price}  P/L {o.profit if o.profit is not None else '?'} {(row.account_json and json.loads(row.account_json).get('currency')) or ''}".strip()))
     db.commit()
     return {"ok": True, "status": o.status}
+
+
+# ------------------------------------------------------------------------------------------------ v14: how the MT5 side is going
+def _order_r(o) -> float | None:
+    """R made by a finished order from the fill and close prices (None when a price or the stop distance is missing)."""
+    if not (o.fill_price and o.close_price and o.sl_dist):
+        return None
+    d = 1.0 if o.direction == "BUY" else -1.0
+    return d * (o.close_price - o.fill_price) / o.sl_dist
+
+
+def stats(db, user, days: int = 30) -> dict:
+    """Everything the Profile page shows about the orders the app sent to MetaTrader 5: the funnel (why orders did or did not go),
+    live positions with floating P/L, closed-trade results (money and R), per pair, per day, execution quality."""
+    row = get_row(db, user.id)
+    cfg = config_of(row)
+    acct = None
+    try:
+        acct = json.loads(row.account_json) if row and row.account_json else None
+    except ValueError:
+        acct = None
+    cut = utcnow() - timedelta(days=max(1, min(days, 365)))
+    orders = (db.query(models.BridgeOrder).filter(models.BridgeOrder.user_id == user.id, models.BridgeOrder.created_at >= cut)
+              .order_by(models.BridgeOrder.id.desc()).limit(1500).all())
+    funnel: dict[str, int] = {}
+    for o in orders:
+        funnel[o.status] = funnel.get(o.status, 0) + 1
+    why: dict[str, int] = {}
+    for o in orders:
+        if o.status in ("skipped", "rejected", "failed", "expired") and o.note:
+            k = o.note.split(" - ")[0][:70]
+            for pat, short in (("Counter-trend", "Counter-trend (against the 4H)"), ("below your minimum", "Below your minimum grade / brain score"),
+                               ("candles old", "Signal too old"), ("already active", "Too many trades already active"),
+                               ("Already ", "Already a trade on that pair"), ("Daily loss", "Daily loss limit reached"),
+                               ("open trades", "Same-currency limit"), ("Price is already", "Price ran away before it was placed"),
+                               ("Expired", "Expired before the EA placed it"), ("Limit order not filled", "Limit never filled"),
+                               ("REAL account", "Real account blocked"), ("spread", "Spread too wide")):
+                if pat in o.note:
+                    k = short
+                    break
+            why[k] = why.get(k, 0) + 1
+    closed = [o for o in orders if o.status == "closed" and o.profit is not None]
+    wins = [o for o in closed if o.profit > 0.005]
+    losses = [o for o in closed if o.profit < -0.005]
+    gp, gl = sum(o.profit for o in wins), -sum(o.profit for o in losses)
+    rs = [(o, _order_r(o)) for o in closed]
+    r_vals = [r for _, r in rs if r is not None]
+    now = utcnow()
+    day0 = _day_start()
+
+    def pl_since(dt):
+        return round(sum(o.profit for o in closed if o.closed_at and o.closed_at >= dt), 2)
+
+    daily: dict[str, dict] = {}
+    for o in closed:
+        if o.closed_at:
+            k = o.closed_at.strftime("%Y-%m-%d")
+            a = daily.setdefault(k, {"date": k, "profit": 0.0, "n": 0, "wins": 0})
+            a["profit"] += o.profit
+            a["n"] += 1
+            a["wins"] += 1 if o.profit > 0.005 else 0
+    series = sorted(daily.values(), key=lambda a: a["date"])[-30:]
+    cum = 0.0
+    for a in series:
+        cum += a["profit"]
+        a["profit"], a["cum"] = round(a["profit"], 2), round(cum, 2)
+    pairs: dict[str, dict] = {}
+    for o, r in rs:
+        a = pairs.setdefault(o.symbol, {"symbol": o.symbol, "broker_symbol": o.broker_symbol, "n": 0, "wins": 0, "profit": 0.0, "r": 0.0})
+        a["n"] += 1
+        a["wins"] += 1 if o.profit > 0.005 else 0
+        a["profit"] = round(a["profit"] + o.profit, 2)
+        a["r"] = round(a["r"] + (r or 0.0), 2)
+    slip = []
+    for o in orders:
+        if o.fill_price and o.entry and o.sl_dist and not o.pullback and o.status in ("open", "closed"):
+            d = 1.0 if o.direction == "BUY" else -1.0
+            slip.append(-d * (o.fill_price - o.entry) / o.sl_dist)          # negative = filled worse than the signal price
+    live = []
+    for o in orders:
+        if o.status not in ("open", "working", "sent"):
+            continue
+        r_now = None
+        if o.status == "open" and o.fill_price and o.price_now and o.sl_dist:
+            r_now = (1.0 if o.direction == "BUY" else -1.0) * (o.price_now - o.fill_price) / o.sl_dist
+        live.append({**order_out(o), "r_now": None if r_now is None else round(r_now, 2),
+                     "held_min": round((now - o.opened_at).total_seconds() / 60) if o.opened_at else None,
+                     "risk_pct": o.risk_pct, "pullback": o.pullback})
+    floating = round(sum((o["profit_now"] or 0.0) for o in live if o["status"] == "open"), 2)
+    recent = [{**order_out(o), "r": None if _order_r(o) is None else round(_order_r(o), 2)} for o in orders[:40]]
+    hold = [(o.closed_at - o.opened_at).total_seconds() / 3600.0 for o in closed if o.closed_at and o.opened_at]
+    return {
+        "currency": (acct or {}).get("currency") or "", "balance": (acct or {}).get("balance"), "equity": (acct or {}).get("equity"),
+        "mode": cfg["mode"], "entry_mode": cfg.get("entry_mode", "market"), "days": days,
+        "funnel": {"created": len(orders), "sent": sum(1 for o in orders if (o.delivered or 0) > 0 or o.opened_at),
+                   "filled": sum(1 for o in orders if o.opened_at), "closed": len(closed), "by_status": funnel,
+                   "not_sent_why": sorted(({"why": k, "n": n} for k, n in why.items()), key=lambda x: -x["n"])[:8]},
+        "results": {"n": len(closed), "wins": len(wins), "losses": len(losses), "breakeven": len(closed) - len(wins) - len(losses),
+                    "win_rate": round(100 * len(wins) / len(closed), 1) if closed else None, "net": round(sum(o.profit for o in closed), 2),
+                    "gross_win": round(gp, 2), "gross_loss": round(-gl, 2), "profit_factor": round(gp / gl, 2) if gl > 0 else None,
+                    "avg_win": round(gp / len(wins), 2) if wins else None, "avg_loss": round(-gl / len(losses), 2) if losses else None,
+                    "best": round(max((o.profit for o in closed), default=0.0), 2), "worst": round(min((o.profit for o in closed), default=0.0), 2),
+                    "net_r": round(sum(r_vals), 2) if r_vals else None, "avg_r": round(sum(r_vals) / len(r_vals), 2) if r_vals else None,
+                    "avg_hold_h": round(sum(hold) / len(hold), 1) if hold else None,
+                    "today": pl_since(day0), "week": pl_since(now - timedelta(days=7)), "month": pl_since(now - timedelta(days=30))},
+        "execution": {"avg_slippage_r": round(sum(slip) / len(slip), 3) if slip else None, "n": len(slip),
+                      "note": "Fill price vs the signal price in R (negative = filled worse). Market orders only."},
+        "live": live, "floating": floating, "daily": series,
+        "pairs": sorted(pairs.values(), key=lambda a: -a["profit"]), "recent": recent,
+    }

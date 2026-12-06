@@ -51,6 +51,12 @@ def drop_token(db: Session = Depends(get_db), user: models.User = Depends(auth.g
     return bridge.view(db, user)
 
 
+@router.get("/stats")
+def order_stats(days: int = Query(30, ge=1, le=365), db: Session = Depends(get_db), user: models.User = Depends(auth.get_current_user)):
+    """Profile page: orders sent to MT5, live positions, P/L, per pair, per day, why orders did not go."""
+    return bridge.stats(db, user, days)
+
+
 @router.get("/orders")
 def list_orders(limit: int = Query(40, ge=1, le=200), db: Session = Depends(get_db),
                 user: models.User = Depends(auth.get_current_user)):
