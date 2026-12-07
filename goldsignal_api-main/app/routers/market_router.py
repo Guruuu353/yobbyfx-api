@@ -358,7 +358,7 @@ def position_view(symbols: str = Query("", description="comma separated app symb
         for v in (a.get("views") or {}).values():
             flat.append({"symbol": a["symbol"], **{k: v[k] for k in ("horizon", "label", "direction", "grade", "score", "status", "best", "plan")}})
     flat.sort(key=lambda x: (rank.get(x["status"], 3), -x["score"]))
-    return {"pairs": out, "ideas": flat, "errors": errors, "min_rr": pos.MIN_RR}
+    return pos._plain({"pairs": out, "ideas": flat, "errors": errors, "min_rr": pos.MIN_RR})
 
 
 @router.get("/position/track")
@@ -369,4 +369,4 @@ def position_track(symbol: str, horizon: Literal["week", "month"] = "week", user
         dfd = drop_incomplete(get_candles(symbol, "1d"), "1d")
     except DataUnavailable as e:
         raise _503(e)
-    return pos.track_record(dfd, horizon)
+    return pos._plain(pos.track_record(dfd, horizon))

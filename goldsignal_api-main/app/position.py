@@ -69,7 +69,7 @@ def _view(h: str, d: int, price: float, bd: Bars, bw: Bars, bm: Bars | None, std
     checks: list[dict] = []
 
     def add(key, label, ok, detail, weight, gate=False):
-        checks.append({"key": key, "label": label, "ok": ok, "detail": detail, "weight": weight, "gate": gate})
+        checks.append({"key": key, "label": label, "ok": None if ok is None else bool(ok), "detail": detail, "weight": weight, "gate": gate})
 
     t_lo = tfst["trend"]
     t_hi = hist["trend"] if hist else 0
@@ -180,10 +180,23 @@ def analyse(dfd: pd.DataFrame, symbol: str = "") -> dict:
             views[h] = _view(h, d, price, bd, bw, bm, std, stw, stm, zd, zw, bd.c)
     best = [v for v in views.values() if v["best"]]
     wk = _trend_name(bias_w) + (" (daily pulling back against the weekly)" if pull_w and not bias_w else "")
-    return {"symbol": symbol, "ok": True, "price": price, "as_of": int(bd.t[-1]),
+    return _plain({"symbol": symbol, "ok": True, "price": price, "as_of": int(bd.t[-1]),
             "bias_week": _trend_name(bias_w or 0), "bias_week_note": wk, "bias_month": _trend_name(bias_m or 0),
             "daily": _trend_name(std["trend"]), "weekly": _trend_name(stw["trend"]), "monthly": _trend_name(t_m),
-            "views": views, "best": [{"horizon": v["horizon"], "direction": v["direction"], "grade": v["grade"], "status": v["status"]} for v in best]}
+            "views": views, "best": [{"horizon": v["horizon"], "direction": v["direction"], "grade": v["grade"], "status": v["status"]} for v in best]})
+
+
+def _plain(o):
+    """numpy numbers / bools -> plain Python so the answer can be sent as JSON (a numpy bool alone makes the whole page fail)."""
+    if isinstance(o, dict):
+        return {str(k): _plain(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_plain(v) for v in o]
+    if isinstance(o, np.generic):
+        o = o.item()
+    if isinstance(o, float) and (o != o or o in (float("inf"), float("-inf"))):
+        return None
+    return o
 
 
 def track_record(dfd: pd.DataFrame, horizon: str = "week", step: int = 5, max_tests: int = 120) -> dict:

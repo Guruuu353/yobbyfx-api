@@ -211,3 +211,15 @@ def test_clean_config_both_and_same_ccy():
     assert bridge.clean_config({"max_same_ccy": 99})["max_same_ccy"] == 8
     cfg = {**bridge.DEFAULTS, "entry_mode": "both"}
     assert bridge.limit_plan(cfg, _rec("BUY", {"price": 99.6, "valid_bars": 6}))["pullback"] > 0
+
+
+def test_long_term_answer_is_json_safe():
+    """Regression: a numpy bool in a check made /market/position fail with 'could not load the long-term view'."""
+    import json, os
+    os.environ.setdefault("GOLDSIGNAL_DEMO", "1")
+    from app import position
+    from app.data_fetcher import drop_incomplete, get_candles
+    for sym in ("EURUSD=X", "GC=F"):
+        a = position.analyse(drop_incomplete(get_candles(sym, "1d"), "1d"), sym)
+        json.dumps(a)
+        json.dumps(position._plain({"x": np.float64("nan"), "y": np.bool_(True), "z": [np.int64(2)]}))
