@@ -128,6 +128,7 @@ class ProfileStats(BaseModel):
 
 class BacktestRequest(BaseModel):
     symbol: str = "GC=F"
+    compare_set: Literal["quick", "full"] = "quick"   # Compare settings: the 9 rows that matter (minutes) or all 24 (long)
     period: str = "59d"           # longer periods use the stored candle history (it grows as the app runs)
     entry_interval: Literal["1m", "5m", "15m", "30m"] = "15m"
     risk_reward: float = 2.0

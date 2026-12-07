@@ -453,7 +453,7 @@ def _disp_fvg(be: Bars, i: int, d: int, look: int = 20) -> dict | None:
         if be.has_volume and j >= 20:
             avg = float(np.mean(be.v[j - 20:j]))
             vol_ok = avg > 0 and float(be.v[j]) >= 2.0 * avg
-        if body < (1.0 if vol_ok else 1.4) * a:
+        if body < (0.9 if vol_ok else 1.2) * a:
             continue
         if d == BULL and float(be.l[j + 1]) > float(be.h[j - 1]):
             return {"idx": j, "lo": float(be.h[j - 1]), "hi": float(be.l[j + 1]), "vol": vol_ok}
@@ -768,20 +768,22 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
                     hit = (tag_, z_)
                 if hit:
                     break
+            inside_ = bool(hit and hit[1]["bottom"] <= price <= hit[1]["top"])
             _add(checks, "opp_zone", "Not inside / right under an opposing zone", 4, hit is None,
                  (f"Price is {'inside' if hit[1]['bottom'] <= price <= hit[1]['top'] else 'within ' + format(cfg.opp_pad_atr, 'g') + ' ATR of'} "
                   f"a {hit[0]} {opp_t} zone {hit[1]['bottom']:.2f}-{hit[1]['top']:.2f} - the {'buy' if d == BULL else 'sell'} runs straight into it")
-                 if hit else f"No opposing {opp_t} zone on top of price", 0.0, True, tf_e)
+                 if hit else f"No opposing {opp_t} zone on top of price",
+                 2.0, bool(inside_ or cfg.precision == "strict"), tf_e)        # v13.1: "on" blocks only INSIDE the zone; just under it costs agreement
         else:
             _add(checks, "opp_zone", "Not inside / right under an opposing zone", 4, None, "Pending zone tap", 0.0, True, tf_e)
         # 2) conflicting triggers stacked on top of each other in a tight, overlapping range = consolidation
         ov, er12 = _overlap_chop(be, i, 12)
-        chop2 = ov >= cfg.chop_overlap and er12 < 0.25
+        chop2 = ov >= cfg.chop_overlap and er12 < 0.20
         _add(checks, "chop2", "Not stacked, overlapping candles (consolidation)", 4, not chop2,
              f"Candles overlap {ov * 100:.0f}% and net travel is {er12:.2f} of the path over 12 bars - consolidation, triggers here are traps"
              if chop2 else f"Overlap {ov * 100:.0f}%, efficiency {er12:.2f} over 12 bars", 0.0, True, tf_e)
         # 3) the backing must be STRUCTURAL (mini BOS / liquidity sweep / post-news move / displacement+FVG), not just RSI or MACD ticking
-        disp = _disp_fvg(be, i, d, _tf_scale(cfg.entry_seconds, 20)) if pat_ok else None
+        disp = _disp_fvg(be, i, d, _tf_scale(cfg.entry_seconds, 30)) if pat_ok else None
         if pat_ok:
             sw_s = sweeps()
             struct_ok = bool(bos is not None or sw_s["sw1"] or sw_s["sweep_e"] or pn_aligned or disp)
@@ -789,7 +791,8 @@ def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bo
                 conf.append("Displacement candle left a fair value gap" + (" on 2x volume" if disp["vol"] else ""))
             _add(checks, "structure", "Structural backing: BOS / liquidity sweep / displacement + FVG", 4, struct_ok,
                  "Mini BOS, sweep or displacement backs the trigger candle" if struct_ok else
-                 "Only indicator ticks (RSI / MACD / EMA) back the trigger - no break of structure, no sweep, no displacement", 0.0, True, tf_e)
+                 "Only indicator ticks (RSI / MACD / EMA) back the trigger - no break of structure, no sweep, no displacement",
+                 2.5, cfg.precision == "strict", tf_e)                         # v13.1: "on" = scored (it used to be a second hard gate on top of the confluence rule)
             if cfg.precision == "strict":
                 _add(checks, "disp", "Sweep -> displacement -> FVG is in place", 4, bool(disp),
                      (f"Displacement through the gap {disp['lo']:.5g}-{disp['hi']:.5g}") if disp else "No displacement candle with a gap in the last bars", 0.0, True, tf_e)

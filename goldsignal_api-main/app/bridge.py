@@ -72,6 +72,7 @@ DEFAULTS: dict = {
     "expire_min": 10, "be_at_r": 1.0, "price_mode": "relative", "max_drift_r": 0.5, "max_spread_pts": 0, "slippage_pts": 30, "minlot_x": 1.5,
     "demo_only": True,
     "entry_mode": "market",         # v13: market = enter at once | limit = rest a pending order at the retest price | both = half of each
+    "guard": True,                  # v13: circuit breaker - pause new trades after a clearly bad run of finished bridge trades
     "max_same_ccy": 2,              # v13: at most this many open trades on the same side of one currency (0 = off). BUY EURUSD + BUY GBPUSD = 2 x short USD
     # --- v2 early entries: the brain reads a setup before the candle-close signal -> enter on the live MT5 price
     "early_enabled": False, "early_min_pct": 80, "early_min_brain": 55, "early_risk_factor": 0.5, "early_topup": True,
@@ -127,6 +128,7 @@ def clean_config(raw: dict | None, base: dict | None = None) -> dict:
     out["max_open_per_pair"] = _num(raw.get("max_open_per_pair", out["max_open_per_pair"]), 1, 5, out["max_open_per_pair"], int)
     out["daily_loss_r"] = _num(raw.get("daily_loss_r", out["daily_loss_r"]), 0, 50, out["daily_loss_r"])
     out["expire_min"] = _num(raw.get("expire_min", out["expire_min"]), 1, 120, out["expire_min"], int)
+    out["guard"] = bool(raw.get("guard", out["guard"]))
     out["max_same_ccy"] = _num(raw.get("max_same_ccy", out["max_same_ccy"]), 0, 8, out["max_same_ccy"], int)
     out["be_at_r"] = _num(raw.get("be_at_r", out["be_at_r"]), 0, 5, out["be_at_r"])
     out["max_drift_r"] = _num(raw.get("max_drift_r", out["max_drift_r"]), 0.05, 3, out["max_drift_r"])
@@ -379,6 +381,22 @@ def _daily_r(db, user_id: int) -> float:
     return float(sum((r or 0.0) for r, in rows))
 
 
+def _recent_closed_r(db, user_id: int, n: int = 8) -> tuple[list[float], float | None]:
+    """R of the last n finished bridge-linked signals (oldest first) and the hours since the newest closed."""
+    ids = [i for i, in db.query(models.BridgeOrder.signal_id).filter(
+        models.BridgeOrder.user_id == user_id, models.BridgeOrder.signal_id != None,   # noqa: E711
+        models.BridgeOrder.status.in_(("sent", "open", "closed"))).order_by(models.BridgeOrder.id.desc()).limit(60).all()]
+    if not ids:
+        return [], None
+    rows = (db.query(models.SignalRecord.result_r, models.SignalRecord.closed_at).filter(
+        models.SignalRecord.id.in_(ids), models.SignalRecord.closed_at != None, models.SignalRecord.result_r != None)   # noqa: E711
+        .order_by(models.SignalRecord.closed_at.desc()).limit(n).all())
+    if not rows:
+        return [], None
+    age = (utcnow() - rows[0][1]).total_seconds() / 3600.0
+    return [float(r) for r, _ in reversed(rows)], age
+
+
 def _daily_pl_pct(db, user_id: int, row) -> float:
     """Closed bridge P&L today as % of the account balance (what daily_loss_pct is measured against)."""
     try:
@@ -430,6 +448,12 @@ def evaluate(db, user_id: int, cfg: dict, rec, age_bars: int, brain_score: float
         return False, f"Daily loss limit reached ({cfg['daily_loss_pct']:g}% of balance) - no new trades today"
     if cfg["daily_loss_r"] > 0 and _daily_r(db, user_id) <= -cfg["daily_loss_r"]:
         return False, f"Daily loss limit reached ({cfg['daily_loss_r']:g}R) - no new trades today"
+    if cfg.get("guard", True):
+        from . import lab
+        rr_, age_ = _recent_closed_r(db, user_id)
+        blocked, why_g = lab.guard(rr_, age_)
+        if blocked:
+            return False, why_g
     return True, ""
 
 

@@ -304,3 +304,17 @@ class BrainLesson(Base):
     n = Column(Integer, default=0)
     net_r = Column(Float, nullable=True)
     rows_json = Column(Text, nullable=True)
+
+
+class LabRun(Base):
+    """v14: one Strategy Lab run (which engine setting is best-supported by the stored candles of a pair, and how it compared with the market).
+    The monitor compares live results against what the recommended setting was expected to do."""
+    __tablename__ = "lab_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    symbol = Column(String, index=True)
+    interval = Column(String, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    recommended = Column(String, nullable=True)
+    result_json = Column(Text, nullable=True)

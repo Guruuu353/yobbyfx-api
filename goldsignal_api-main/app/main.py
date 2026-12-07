@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import models
 from .database import engine, ensure_columns
-from .routers import auth_router, signals_router, backtest_router, profile_router, market_router, alerts_router, news_router, push_router, bridge_router, brain_router
+from .routers import auth_router, signals_router, backtest_router, profile_router, market_router, alerts_router, news_router, push_router, bridge_router, brain_router, lab_router
 
 logging.basicConfig(level=logging.INFO)
 
@@ -34,6 +34,7 @@ app.include_router(news_router.router)
 app.include_router(push_router.router)
 app.include_router(bridge_router.router)
 app.include_router(brain_router.router)
+app.include_router(lab_router.router)
 
 
 @app.on_event("startup")

@@ -220,6 +220,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     reclaim_q: list[dict] = []          # stopped-out trades that may get ONE stop-hunt re-entry (reentry.py)
     skipped["reentry"] = 0
     skipped["limit_missed"] = 0
+    gate_blocks: dict[str, int] = {}                  # v13.1: which rule stopped a candle that had a zone tap AND a trigger (why "no trades")
     missed_limit: list[dict] = []        # signals whose limit never filled, valued as if they had been taken at the market
     for i in range(30, n):
         T = int(ts_arr[i]) + step  # close time of candle i
@@ -265,6 +266,9 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
         if res is None:
             res = evaluate_entry(h4, h1, be, i, cfg, bool(sess[i]), True, lv.at(T), fast=True)
         fired = res["direction"] in ("BUY", "SELL")
+        if not fired and res.get("zone_ok") and res.get("pat_ok"):
+            k_ = res.get("blocked_by") or ("agreement" if res.get("agreement") is not None else "rule")
+            gate_blocks[k_] = gate_blocks.get(k_, 0) + 1
 
         if collect_previews and not fired:
             _note_preview(previews, last_prev, res, i, ts_arr, step, cfg)
@@ -407,6 +411,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     out["from_ts"], out["to_ts"] = int(ts_arr[0]), int(ts_arr[-1])
     out["fill"], out["spread"], out["slippage"] = fill, spread, slippage
     out["skipped"] = skipped
+    out["gate_blocks"] = dict(sorted(gate_blocks.items(), key=lambda kv: -kv[1]))
     out["diagnostics"] = diagnostics(closed_)
     out["news_blackouts"] = len(news_windows or ())
     out["expired"] = sum(1 for t in trades if t.get("result") == "expired")

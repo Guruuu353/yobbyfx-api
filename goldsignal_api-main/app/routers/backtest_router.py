@@ -1,4 +1,5 @@
 import json
+import os
 import logging
 import threading
 import time
@@ -88,7 +89,7 @@ def _run_body(payload, db: Session, user_id: int, progress=None) -> schemas.Back
     stats = {k: result[k] for k in ("profit_factor", "max_drawdown_r", "best_streak", "worst_streak",
                                     "by_session", "by_direction", "equity_ts", "bars", "from_ts", "to_ts", "htf_source",
                                     "min_agreement_requested", "min_agreement_effective", "breakeven_at_r", "breakevens",
-                                    "style", "max_open", "sens", "fill", "spread", "slippage", "skipped", "expired",
+                                    "style", "max_open", "sens", "fill", "spread", "slippage", "skipped", "gate_blocks", "expired",
                                     "total_cost_r", "trades_per_day", "days", "diagnostics")}
     stats["news_windows"] = len(nwin)
     stats["news_level"] = payload.news or settings_mod.news_prefs()["filter"]
@@ -159,6 +160,67 @@ COMPARE = [
 ]
 
 
+QUICK_KEYS = ("v12", "v13_filters", "v13_exits", "v13_full", "v13_strict", "v13_both", "smc_confirm", "safe", "baseline")
+_CTX: dict = {}               # filled before the worker processes are forked, so the candles are shared instead of copied
+
+
+def _rows_for(payload) -> list:
+    if getattr(payload, "compare_set", "quick") == "full":
+        return list(COMPARE)
+    return [c for k in QUICK_KEYS for c in COMPARE if c[0] == k]
+
+
+def _compare_row(n: int) -> dict:
+    """One row of the comparison (runs in a worker process or inline)."""
+    c = _CTX
+    key, label, eng_full = c["rows"][n]
+    payload, df, df1, nwin, split = c["payload"], c["df"], c["df1"], c["nwin"], c["split"]
+    eng = {**_engine(payload), **{k: v for k, v in eng_full.items() if k not in ("rr", "be", "exit", "early")}}
+    if "exit" in eng_full:
+        eng["mgmt"] = trades_mod.mgmt_of({"mode": eng_full["exit"], "early_exit": bool(eng_full.get("early"))})
+    elif "rr" in eng_full or "be" in eng_full:
+        eng["mgmt"] = {"mode": "classic"}                 # the quick-exit rows are defined with the classic break-even rule
+    if "precision" not in eng_full:                       # the older rows keep the v12 entry rules so they stay comparable
+        eng.update(precision="off", rr_mode="fixed", reentry=False)
+    r = _run(payload, df, df1, nwin, eng, rr=eng_full.get("rr"), be=eng_full.get("be"))
+    cl = [t for t in r["trades"] if t.get("result") in ("win", "loss", "breakeven")]
+    oos = [t for t in cl if t["entry_ts"] >= split]
+    d = r.get("diagnostics") or {}
+    return {"key": key, "label": label, "engine": eng_full, "trades": r["total_trades"], "win_rate": r["win_rate"],
+            "net_r": r["net_r"], "avg_r": r["avg_r"], "profit_factor": r["profit_factor"],
+            "max_drawdown_r": r["max_drawdown_r"], "avg_win_r": d.get("avg_win_r"), "avg_loss_r": d.get("avg_loss_r"),
+            "worst_streak": r["worst_streak"], "skipped": r["skipped"], "gate_blocks": r.get("gate_blocks"),
+            "oos_trades": len(oos), "oos_net_r": round(sum(t["r"] for t in oos), 2),
+            "oos_win_rate": round(100 * sum(1 for t in oos if t["result"] == "win") / len(oos), 1) if oos else None}
+
+
+def _map_rows(n: int, progress=None, labels=None, fn=None) -> list[dict]:
+    """Run the comparison rows in parallel worker processes (the engine is pure Python: threads would not help). Falls back to one at a time."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    fn = fn or _compare_row
+    workers = max(1, min(4, (os.cpu_count() or 2), n))
+    if workers > 1 and "fork" in mp.get_all_start_methods():
+        try:
+            out: dict[int, dict] = {}
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as ex:
+                futs = {ex.submit(fn, i): i for i in range(n)}
+                for k, f in enumerate(as_completed(futs)):
+                    i = futs[f]
+                    out[i] = f.result()
+                    if progress:
+                        progress(k + 1, n, f"{labels[i] if labels else i} (done)")
+            return [out[i] for i in range(n)]
+        except Exception:  # noqa: BLE001 - a broken pool must not lose the whole comparison
+            log.exception("parallel compare failed, running one at a time")
+    rows = []
+    for i in range(n):
+        if progress:
+            progress(i, n, labels[i] if labels else str(i))
+        rows.append(fn(i))
+    return rows
+
+
 def _compare_body(payload, db: Session, progress=None) -> dict:
     """Same candles, same costs, same news windows - only the engine strictness changes. Shows which setting loses least
     on YOUR data, with the last 30% of the period reported separately (out-of-sample) so a lucky fit does not fool you."""
@@ -167,35 +229,17 @@ def _compare_body(payload, db: Session, progress=None) -> dict:
                             level=payload.news if payload.news in ("off", "high", "all") else None)
     t0, t1 = int(df.index[0].timestamp()), int(df.index[-1].timestamp())
     split = t0 + int(0.7 * (t1 - t0))
-    rows = []
-    for n_done, (key, label, eng_full) in enumerate(COMPARE):
-        if progress:
-            progress(n_done, len(COMPARE), label)
-        eng = {**_engine(payload), **{k: v for k, v in eng_full.items() if k not in ("rr", "be", "exit", "early")}}
-        if "exit" in eng_full:
-            eng["mgmt"] = trades_mod.mgmt_of({"mode": eng_full["exit"], "early_exit": bool(eng_full.get("early"))})
-        elif "rr" in eng_full or "be" in eng_full:
-            eng["mgmt"] = {"mode": "classic"}                 # the quick-exit rows are defined with the classic break-even rule
-        if "precision" not in eng_full:                       # the older rows keep the v12 entry rules so they stay comparable
-            eng.update(precision="off", rr_mode="fixed", reentry=False)
-        r = _run(payload, df, df1, nwin, eng, rr=eng_full.get("rr"), be=eng_full.get("be"))
-        cl = [t for t in r["trades"] if t.get("result") in ("win", "loss", "breakeven")]
-        oos = [t for t in cl if t["entry_ts"] >= split]
-        d = r.get("diagnostics") or {}
-        rows.append({"key": key, "label": label, "engine": eng_full, "trades": r["total_trades"], "win_rate": r["win_rate"],
-                     "net_r": r["net_r"], "avg_r": r["avg_r"], "profit_factor": r["profit_factor"],
-                     "max_drawdown_r": r["max_drawdown_r"], "avg_win_r": d.get("avg_win_r"), "avg_loss_r": d.get("avg_loss_r"),
-                     "worst_streak": r["worst_streak"], "skipped": r["skipped"],
-                     "oos_trades": len(oos), "oos_net_r": round(sum(t["r"] for t in oos), 2),
-                     "oos_win_rate": round(100 * sum(1 for t in oos if t["result"] == "win") / len(oos), 1) if oos else None})
+    rows_def = _rows_for(payload)
+    _CTX.clear()
+    _CTX.update(rows=rows_def, payload=payload, df=df, df1=df1, nwin=nwin, split=split)
+    rows = _map_rows(len(rows_def), progress, [r[1] for r in rows_def])
+    _CTX.clear()
     ok = [r for r in rows if r["trades"] >= 15 and r["net_r"] > 0 and r["oos_net_r"] >= 0]
     best = max(ok, key=lambda r: r["net_r"] / (r["max_drawdown_r"] + 1.0)) if ok else None
     return {"symbol": payload.symbol, "entry_interval": payload.entry_interval, "style": payload.style, "days": round((t1 - t0) / 86400, 1),
-            "rows": rows, "recommended": best["key"] if best else None, "split_ts": split,
+            "rows": rows, "recommended": best["key"] if best else None, "split_ts": split, "set": getattr(payload, "compare_set", "quick"),
             "verdict": ("Best risk-adjusted setting on this data: " + best["label"] + ". Check it also held up in the last 30% (out-of-sample) before trusting it."
                         if best else "No setting made money on this pair/timeframe in both the full period and the last 30% - do not trade it with these rules. Try another pair, timeframe or style.")}
-
-
 
 
 @router.post("/compare")
@@ -233,7 +277,7 @@ def _start(kind: str, payload, user_id: int) -> dict:
             raise HTTPException(429, "Two backtests are already running - wait for one to finish.")
         jid = uuid.uuid4().hex[:12]
         job = {"id": jid, "kind": kind, "user_id": user_id, "status": "running", "created": now,
-               "progress": {"done": 0, "total": 1 if kind == "run" else len(COMPARE), "label": "Loading candles"},
+               "progress": {"done": 0, "total": 1 if kind == "run" else len(_rows_for(payload)), "label": "Loading candles"},
                "result": None, "error": None}
         _JOBS[jid] = job
 
