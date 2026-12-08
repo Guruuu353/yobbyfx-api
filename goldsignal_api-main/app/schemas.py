@@ -151,6 +151,7 @@ class BacktestRequest(BaseModel):
     exit_mode: Optional[str] = None   # smart | classic
     early_exit: Optional[bool] = None
     reentry: Optional[bool] = None
+    auto_regime: Optional[bool] = None     # v14: pick the engine settings per market regime (trend / range / volatile)
     entry_mode: Optional[str] = None  # market | limit (limit = wait for the retest price; see backtest "limit" block)
 
 

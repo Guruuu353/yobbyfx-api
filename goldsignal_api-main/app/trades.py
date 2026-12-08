@@ -285,3 +285,43 @@ def can_open(open_trades: list[dict], sig: dict, max_open: int = 3, min_gap_r: f
         if zone and tz and zone.get("formed_ts") == tz.get("formed_ts") and zone.get("top") == tz.get("top"):
             return False, "same zone as a running trade"
     return True, ""
+
+
+# ------------------------------------------------------------------------------------------ v14: no repeating the same mistake
+BURN_HOURS = 24          # a zone that just stopped us out is not traded again in the same direction for this long (a stop-hunt re-entry is exempt)
+SAME_IDEA_HOURS = 3      # the same level / zone is not signalled twice within this long, whatever the style (swing + scalp = one idea)
+
+
+def zone_key(zone) -> tuple | None:
+    """Identity of a 1H/4H zone (when it formed and its edges) - what 'the same setup' means."""
+    if not isinstance(zone, dict):
+        return None
+    f, t = zone.get("formed_ts"), zone.get("top")
+    if f is None and t is None:
+        return None
+    return (f, round(float(t), 6) if t is not None else None, round(float(zone.get("bottom")), 6) if zone.get("bottom") is not None else None)
+
+
+def repeat_block(direction: str, entry: float, sl: float, zone, ts: int, history: list[dict]) -> str:
+    """Is this signal a repeat of one we already took? history: dicts of direction, entry, sl, zone, ts (candle time),
+    result ('loss' | 'win' | 'breakeven' | 'open' ...). Returns the reason, or '' when it is a fresh idea.
+    Same direction only: an opposite signal is a different idea (and is handled by the opposing-trade rules)."""
+    risk = abs(float(entry) - float(sl)) or 1e-9
+    zk = zone_key(zone)
+    for h in history:
+        if h.get("direction") != direction:
+            continue
+        age = ts - int(h.get("ts") or 0)
+        if age < 0:
+            continue
+        same_zone = zk is not None and zone_key(h.get("zone")) == zk
+        same_level = abs(float(h["entry"]) - float(entry)) < 0.5 * risk
+        res_ = h.get("result")
+        if h.get("exit_ts") is not None and int(h["exit_ts"]) > ts:
+            res_ = "open"                                   # not finished yet at the time of this signal: no hindsight
+        if res_ in ("loss", "lost"):
+            if (same_zone or same_level) and age < BURN_HOURS * 3600:
+                return "this zone / level already stopped us out in the last %d h - not taking the same trade again" % BURN_HOURS
+        elif (same_zone or same_level) and (res_ in (None, "open") or age < SAME_IDEA_HOURS * 3600):
+            return "same idea as a trade already taken (same %s)" % ("zone" if same_zone else "price level")
+    return ""

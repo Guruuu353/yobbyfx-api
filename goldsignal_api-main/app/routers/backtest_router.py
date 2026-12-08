@@ -52,6 +52,23 @@ def _prepare(payload: schemas.BacktestRequest):
     return period, df, df1
 
 
+def history_note(payload, days: float) -> str | None:
+    """Tell the user when the candles on hand cover fewer days than asked for (Yahoo serves ~59 days of 5m / 15m / 30m; older candles only
+    exist if the app has been running and storing them). Without this a '120 day' run silently covers ~59 and looks like 'too few trades'."""
+    from ..data_fetcher import period_days
+    try:
+        want = period_days(payload.period)
+    except ValueError:
+        return None
+    if payload.entry_interval == "1m":
+        want = min(want, 7)
+    if days >= 0.85 * want:
+        return None
+    return (f"You asked for {round(want)} days but only {round(days)} days of {payload.entry_interval} candles exist. The free data source serves about 59 days of "
+            f"{payload.entry_interval}; older candles exist only for the time this app has been running and storing them (it stores them automatically for your pairs). "
+            "A short window means few trades and a noisy result - try a longer timeframe (30m / 1h entries) for a longer test, or come back in a few weeks.")
+
+
 def _engine(payload) -> dict:
     ep = settings_mod.engine_prefs()
     g = lambda k: getattr(payload, k, None)          # noqa: E731
@@ -65,6 +82,7 @@ def _engine(payload) -> dict:
             "rr_min": ep["rr_min"], "rr_max": g("rr_max") or ep["rr_max"],
             "entry_mode": g("entry_mode") if g("entry_mode") in ("market", "limit", "both") else "market",
             "reentry": ep["reentry"] if g("reentry") is None else bool(g("reentry")),
+            "auto_regime": bool(ep.get("auto_regime", False)) if g("auto_regime") is None else bool(g("auto_regime")),
             "mgmt": trades_mod.mgmt_of({"mode": exit_mode, "early_exit": ep["early_exit"] if g("early_exit") is None else g("early_exit")})}
 
 
@@ -90,7 +108,8 @@ def _run_body(payload, db: Session, user_id: int, progress=None) -> schemas.Back
                                     "by_session", "by_direction", "equity_ts", "bars", "from_ts", "to_ts", "htf_source",
                                     "min_agreement_requested", "min_agreement_effective", "breakeven_at_r", "breakevens",
                                     "style", "max_open", "sens", "fill", "spread", "slippage", "skipped", "gate_blocks", "expired",
-                                    "total_cost_r", "trades_per_day", "days", "diagnostics")}
+                                    "total_cost_r", "trades_per_day", "days", "diagnostics", "auto_regime", "regimes")}
+    stats["history_note"] = history_note(payload, float(result.get("days") or 0))
     stats["news_windows"] = len(nwin)
     stats["news_level"] = payload.news or settings_mod.news_prefs()["filter"]
     stats["engine"] = eng
@@ -153,6 +172,8 @@ COMPARE = [
      {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "early": True, "reentry": True}),
     ("v13_strict", "Everything + strict precision (displacement + FVG required)",
      {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "strict", "rr_mode": "auto", "exit": "smart", "reentry": True}),
+    ("v14_auto", "AUTO by market: trend / range / volatile each use their own settings",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "auto_regime": True}),
     ("quick1", "Quick exit: 1R target, no breakeven", {"amd_mode": "off", "quality": "standard", "daily_stop": 2, "rr": 1.0, "be": 0}),
     ("quick15", "Quick exit: 1.5R target, no breakeven", {"amd_mode": "off", "quality": "standard", "daily_stop": 2, "rr": 1.5, "be": 0}),
     ("sel_quick1", "Selective + 1R target", {"amd_mode": "off", "quality": "selective", "daily_stop": 2, "rr": 1.0, "be": 0}),
@@ -160,7 +181,7 @@ COMPARE = [
 ]
 
 
-QUICK_KEYS = ("v12", "v13_filters", "v13_exits", "v13_full", "v13_strict", "v13_both", "smc_confirm", "safe", "baseline")
+QUICK_KEYS = ("v12", "v13_filters", "v13_exits", "v13_full", "v13_strict", "v13_both", "v14_auto", "smc_confirm", "safe", "baseline")
 _CTX: dict = {}               # filled before the worker processes are forked, so the candles are shared instead of copied
 
 
@@ -237,6 +258,7 @@ def _compare_body(payload, db: Session, progress=None) -> dict:
     ok = [r for r in rows if r["trades"] >= 15 and r["net_r"] > 0 and r["oos_net_r"] >= 0]
     best = max(ok, key=lambda r: r["net_r"] / (r["max_drawdown_r"] + 1.0)) if ok else None
     return {"symbol": payload.symbol, "entry_interval": payload.entry_interval, "style": payload.style, "days": round((t1 - t0) / 86400, 1),
+            "history_note": history_note(payload, (t1 - t0) / 86400),
             "rows": rows, "recommended": best["key"] if best else None, "split_ts": split, "set": getattr(payload, "compare_set", "quick"),
             "verdict": ("Best risk-adjusted setting on this data: " + best["label"] + ". Check it also held up in the last 30% (out-of-sample) before trusting it."
                         if best else "No setting made money on this pair/timeframe in both the full period and the last 30% - do not trade it with these rules. Try another pair, timeframe or style.")}
@@ -344,6 +366,7 @@ class EngineSettings(BaseModel):
     exit_mode: Optional[str] = None      # smart | classic
     early_exit: Optional[bool] = None
     reentry: Optional[bool] = None
+    auto_regime: Optional[bool] = None
 
 
 @eng_router.get("/settings")
@@ -356,4 +379,50 @@ def put_engine(p: EngineSettings, user: models.User = Depends(auth.get_current_u
     from ..routers import signals_router
     signals_router._REPLAY_CACHE.clear()
     return settings_mod.set_engine_prefs(p.amd, p.quality, p.daily_stop, p.smc, p.precision, p.rr_mode, p.rr_min, p.rr_max,
-                                         p.exit_mode, p.early_exit, p.reentry)
+                                         p.exit_mode, p.early_exit, p.reentry, p.auto_regime)
+
+
+@router.get("/longterm")
+def longterm_backtest(symbols: str = "", user: models.User = Depends(auth.get_current_user)):
+    """v14: how the LONG-TERM calls (week and month ideas) would have worked on each pair's stored daily history (point-in-time, no look-ahead).
+    The same rule that now creates long-term signals live."""
+    from .. import position as pos
+    from .. import bridge as bridge_mod
+    from ..database import SessionLocal
+    from ..data_fetcher import drop_incomplete, get_candles
+    syms = [x.strip() for x in symbols.split(",") if x.strip()]
+    if not syms:
+        db = SessionLocal()
+        try:
+            syms = list(bridge_mod.my_pairs(db, user.id) or list(bridge_mod.KNOWN)[:8])
+        finally:
+            db.close()
+    rows, errs = [], {}
+    for sym in syms[:10]:
+        try:
+            dfd = drop_incomplete(get_candles(sym, "1d"), "1d")
+            for hz in ("week", "month"):
+                rows.append({"symbol": sym, **pos.track_record(dfd, hz)})
+        except Exception as e:  # noqa: BLE001 - one pair must not hide the rest
+            errs[sym] = str(e)[:160]
+    done = [r for r in rows if r.get("closed")]
+    tot = {"calls": sum(r["calls"] for r in rows), "closed": sum(r["closed"] for r in done), "net_r": round(sum(r["net_r"] for r in done), 2)}
+    tot["avg_r"] = round(tot["net_r"] / tot["closed"], 2) if tot["closed"] else None
+    return pos._plain({"rows": rows, "total": tot, "errors": errs,
+                       "note": "Daily candles only, so these are few trades per pair by design; under ~30 closed calls in total is too few to trust."})
+
+
+@eng_router.get("/regime")
+def engine_regime(symbol: str, interval: str = "15m", user: models.User = Depends(auth.get_current_user)):
+    """What kind of market is this pair in right now, and which settings 'Auto by market' uses for it."""
+    from .. import regime as rg
+    from ..data_fetcher import drop_incomplete, get_candles
+    from ..structure import Bars
+    try:
+        de = drop_incomplete(get_candles(symbol, interval), interval)
+    except DataUnavailable as e:
+        raise HTTPException(503, str(e))
+    info = rg.classify(Bars(de.tail(400)), min(len(de), 400) - 1)
+    p = rg.preset(info["regime"])
+    return {"symbol": symbol, "interval": interval, **info, "auto_on": bool(settings_mod.engine_prefs().get("auto_regime")),
+            "uses": {k: p[k] for k in ("precision", "quality", "amd_mode", "smc", "rr_mode", "exit", "reentry")}, "why": p["why"]}

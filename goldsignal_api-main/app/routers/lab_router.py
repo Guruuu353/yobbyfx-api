@@ -42,6 +42,7 @@ CANDIDATES = [
     ("full80", "Everything, but only agreement +10%", {**_BASE, "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True}, 10),
     ("strict", "Everything with strict precision", {**_BASE, "precision": "strict", "rr_mode": "auto", "exit": "smart", "reentry": True}, 0),
     ("both", "Everything, half market + half limit", {**_BASE, "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "entry_mode": "both"}, 0),
+    ("autoreg", "AUTO by market (trend / range / volatile each use their own settings)", {**_BASE, "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "auto_regime": True}, 0),
     ("selective", "Everything + selective quality", {**_BASE, "quality": "selective", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True}, 0),
     ("noamd", "Everything without the AMD rule", {**_BASE, "amd_mode": "off", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True}, 0),
 ]
@@ -103,7 +104,7 @@ def _lab_body(db: Session, user_id: int, body: LabIn, progress=None) -> dict:
            "bar": {"min_trades": lab.MIN_TRADES, "min_p_edge": lab.MIN_P_EDGE, "min_pos_folds": lab.MIN_POS_FOLDS, "folds": lab.FOLDS},
            "verdict": _verdict(best, body, t0, t1)}
     if best:
-        res["settings"] = {k: v for k, v in best["engine"].items() if k in ("precision", "rr_mode", "exit", "reentry", "smc", "amd_mode", "quality", "daily_stop", "entry_mode")}
+        res["settings"] = {k: v for k, v in best["engine"].items() if k in ("precision", "rr_mode", "exit", "reentry", "smc", "amd_mode", "quality", "daily_stop", "entry_mode", "auto_regime")}
         res["settings"]["min_agreement_add"] = best.get("min_agreement_add", 0)
     db.add(models.LabRun(user_id=user_id, symbol=body.symbol, interval=body.entry_interval, recommended=res["recommended"], result_json=json.dumps(res, default=str)))
     db.commit()

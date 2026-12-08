@@ -40,6 +40,8 @@ COLLECT_EVERY = 1800     # candle collector period (s)
 _started = False
 _last: dict[tuple, float] = {}
 _last_collect = 0.0
+_last_long = 0.0
+LONG_EVERY = 6 * 3600       # long-term ideas are daily-candle based: looking every 6 h is plenty
 STATUS: dict = {"last_tick": None, "scans": 0, "expert_pairs": 0, "errors": 0, "last_error": None}
 
 
@@ -119,6 +121,22 @@ def tick(force: bool = False) -> int:
         if now - _last_collect >= COLLECT_EVERY:
             _last_collect = now
             collect([t for t in targets if t["expert"]])
+        global _last_long
+        if now - _last_long >= LONG_EVERY:              # v14: long-term ideas that are ready become tracked signals
+            _last_long = now
+            from . import longsig
+            by_user: dict[int, set] = {}
+            for t in targets:
+                if t["expert"]:
+                    by_user.setdefault(t["user_id"], set()).add(t["symbol"])
+            for uid, syms in by_user.items():
+                try:
+                    u = db.get(models.User, uid)
+                    if u is not None:
+                        longsig.scan(db, u, sorted(syms))
+                except Exception:  # noqa: BLE001
+                    log.exception("long-term scan failed")
+                    db.rollback()
     finally:
         db.close()
     STATUS["last_tick"] = int(time.time())

@@ -25,6 +25,8 @@ from ..database import get_db
 from ..levels import key_levels
 from ..models import utcnow
 from ..structure import Bars
+from .. import regime as regime_mod
+from .. import longsig
 
 log = logging.getLogger("goldsignal.scan")
 router = APIRouter(prefix="/signals", tags=["signals"])
@@ -104,15 +106,16 @@ def track_open(db: Session, user: models.User) -> tuple[list[models.SignalRecord
         if not (rec.entry_price and rec.stop_loss and rec.take_profit):
             continue
         try:
-            if rec.symbol not in frames:
-                frames[rec.symbol] = get_candles(rec.symbol, "5m")
-            df = frames[rec.symbol]
+            fk = (rec.symbol, "1h" if rec.style == "position" else "5m")            # long-term trades are followed on hourly candles (weeks of history)
+            if fk not in frames:
+                frames[fk] = get_candles(rec.symbol, fk[1])
+            df = frames[fk]
         except DataUnavailable:
             continue
         td = _trade_dict(rec)
         t = df.index.as_unit("s").asi8
         st = trades.replay(td, t, df["Open"].to_numpy(float), df["High"].to_numpy(float), df["Low"].to_numpy(float),
-                           df["Close"].to_numpy(float), be_at=1.0, mgmt=settings_mod.mgmt())
+                           df["Close"].to_numpy(float), be_at=1.0, mgmt=_mgmt_for(_jload(rec.plan_json, {}).get("regime")))
         price = float(df["Close"].iloc[-1])
         was_be = bool(rec.be_moved)
         rec.max_r, rec.min_r, rec.be_moved, rec.current_sl = st["max_r"], st["min_r"], st["be_moved"], st["current_sl"]
@@ -141,11 +144,11 @@ def track_open(db: Session, user: models.User) -> tuple[list[models.SignalRecord
                        f"BREAKEVEN exit - {rec.symbol} {rec.direction}" if be else f"STOP LOSS - {rec.symbol} {rec.direction}"),
                 message=f"{rec.direction} from {rec.entry_price:.5g} closed at {rec.outcome_price:.5g} ({sign}{st['result_r']}R)"))
             closed.append(rec)
-        elif age_h > EXPIRE_HOURS:
+        elif age_h > (longsig.expire_hours(rec) if rec.style == "position" else EXPIRE_HOURS):
             rec.status, rec.closed_at, rec.outcome, rec.health = "expired", now, "auto", None
             db.add(models.Alert(user_id=user.id, kind="info", symbol=rec.symbol, signal_id=rec.id,
                                 title=f"Signal expired - {rec.symbol} {rec.direction}",
-                                message=f"Neither TP nor SL was reached within {EXPIRE_HOURS}h."))
+                                message=f"Neither TP nor SL was reached within {round((longsig.expire_hours(rec) if rec.style == 'position' else EXPIRE_HOURS))}h."))
             closed.append(rec)
         else:
             m = trades.live_metrics(td, st, price)
@@ -156,7 +159,7 @@ def track_open(db: Session, user: models.User) -> tuple[list[models.SignalRecord
             for e in fresh_trail[-1:]:                           # smart exits: tell the user where the stop is NOW (only the newest)
                 db.add(models.Alert(user_id=user.id, kind="update", symbol=rec.symbol, signal_id=rec.id,
                                     title=f"Move your stop - {rec.symbol} {rec.direction}", message=e["text"]))
-            if st["be_moved"] and not was_be and settings_mod.mgmt().get("mode") != "smart":
+            if st["be_moved"] and not was_be and _mgmt_for(_jload(rec.plan_json, {}).get("regime")).get("mode") != "smart":
                 db.add(models.Alert(user_id=user.id, kind="update", symbol=rec.symbol, signal_id=rec.id,
                                     title=f"Stop to breakeven - {rec.symbol} {rec.direction}",
                                     message=f"+1R reached. Move your stop to the entry {rec.entry_price:.5g}; the trade can no longer lose."))
@@ -220,16 +223,25 @@ CATCHUP_HOURS = 6                                        # how far back one scan
 
 
 def _make_cfg(style: str, rr: float, min_agreement: float, sessions_only: bool, entry_interval: str,
-              breakeven_at_r: float, sens: str = "normal", news_windows: tuple = (), spread: float = 0.0) -> strat.Cfg:
+              breakeven_at_r: float, sens: str = "normal", news_windows: tuple = (), spread: float = 0.0, reg: str | None = None) -> strat.Cfg:
     step = INTERVAL_SECONDS[entry_interval]
-    return strat.Cfg(rr=rr, min_agreement=strat.min_agreement_for(min_agreement, rr, step, style, sens),
+    ov = regime_mod.cfg_overrides(reg) if reg else {}            # v14 'Auto by market': the regime decides precision / quality / AMD / smc / reward
+    ep_ = settings_mod.engine_prefs()
+    return strat.Cfg(**{**dict(rr=rr, min_agreement=strat.min_agreement_for(min_agreement, rr, step, style, sens),
                      sessions_only=sessions_only, entry_seconds=step, entry_interval=entry_interval,
                      breakeven_at_r=breakeven_at_r, style=style, news_windows=tuple(news_windows), spread=spread,
                      amd_mode=settings_mod.engine_prefs()["amd"], quality=settings_mod.engine_prefs()["quality"],
                      daily_stop=settings_mod.engine_prefs()["daily_stop"], smc=settings_mod.engine_prefs()["smc"],
                      precision=settings_mod.engine_prefs()["precision"], rr_mode=settings_mod.engine_prefs()["rr_mode"],
                      rr_min=settings_mod.engine_prefs()["rr_min"], rr_max=settings_mod.engine_prefs()["rr_max"],
-                     **strat.engine_flags(style, sens))
+                     **strat.engine_flags(style, sens)), **ov})
+
+
+def _mgmt_for(regime_name: str | None) -> dict:
+    """Exit rule of a trade: the global setting, or (Auto by market) the one its regime calls for."""
+    if regime_name and settings_mod.engine_prefs().get("auto_regime"):
+        return trades.mgmt_of({"mode": regime_mod.preset(regime_name)["exit"], "early_exit": False})
+    return settings_mod.mgmt()
 
 
 def _plan_json(sig: dict) -> str:
@@ -237,7 +249,7 @@ def _plan_json(sig: dict) -> str:
         "bias_4h": sig.get("bias_4h"), "bias_1h": sig.get("bias_1h"), "zone": sig.get("zone"),
         "confirmations": sig.get("confirmations"), "pattern": (sig.get("pattern") or {}).get("label"),
         "tp_reason": sig.get("tp_reason"), "reward_r": sig.get("reward_r"), "style": sig.get("style"),
-        "highlights": sig.get("highlights"), "retest_entry": sig.get("retest_entry"), "reentry_of": sig.get("reentry_of"),
+        "highlights": sig.get("highlights"), "regime": sig.get("regime"), "retest_entry": sig.get("retest_entry"), "reentry_of": sig.get("reentry_of"),
         "vol_ratio": round(float((sig.get("volatility") or {}).get("ratio")), 3) if (sig.get("volatility") or {}).get("ratio") is not None else None},
         default=str)
 
@@ -262,7 +274,7 @@ def _peek_outcome(symbol: str, cand: dict, step: int) -> dict | None:
     td = {"direction": cand["direction"], "entry": cand["entry_price"], "sl": cand["stop_loss"],
           "tp": cand["take_profit"], "start_ts": int(cand["candle_ts"]) + step}
     return trades.replay(td, df.index.as_unit("s").asi8, df["Open"].to_numpy(float), df["High"].to_numpy(float),
-                         df["Low"].to_numpy(float), df["Close"].to_numpy(float), be_at=1.0, mgmt=settings_mod.mgmt())
+                         df["Low"].to_numpy(float), df["Close"].to_numpy(float), be_at=1.0, mgmt=_mgmt_for(cand.get("regime")))
 
 
 def _reentry_candidate(db: Session, user: models.User, symbol: str, entry_interval: str, style: str, c_: strat.Cfg, ctx: tuple,
@@ -428,18 +440,27 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
         log.exception("news windows failed")
         nwin = []
     spread = round(price * 0.0001, 6)                 # same ~1 basis point the backtest charges
-    cfg = _make_cfg("swing", rr, min_agreement, sessions_only, entry_interval, breakeven_at_r, sens, tuple(nwin), spread)
+    reg_now = None
+    if settings_mod.engine_prefs().get("auto_regime"):
+        try:
+            reg_now = regime_mod.classify(Bars(de), len(de) - 1)
+        except Exception:  # noqa: BLE001 - falls back to the fixed settings
+            log.exception("regime failed")
+    cfg = _make_cfg("swing", rr, min_agreement, sessions_only, entry_interval, breakeven_at_r, sens, tuple(nwin), spread, reg_now["regime"] if reg_now else None)
     sig, analysis = strat.build_signal(d4, d1, de, cfg, levels, sess_mask, market_ok, forming_bar=forming_bar,
                                        ctx=ctx, futures=futures)
     sig["min_agreement_requested"] = min_agreement
     sig["min_agreement_effective"] = round(cfg.min_agreement, 1)
+    sig["regime"] = reg_now["regime"] if reg_now else None
+    sig["regime_info"] = ({**reg_now, "preset": regime_mod.preset(reg_now["regime"])["why"]} if reg_now else None)
     sig["entry_check"] = strat.entry_check(sig.get("direction"), sig.get("entry_price"), sig.get("stop_loss"), sig.get("take_profit"), price)
 
     scalp_sig = scfg = None
     if scalp:
-        scfg = _make_cfg("scalp", rr, min_agreement, sessions_only, entry_interval, breakeven_at_r, sens, tuple(nwin), spread)
+        scfg = _make_cfg("scalp", rr, min_agreement, sessions_only, entry_interval, breakeven_at_r, sens, tuple(nwin), spread, reg_now["regime"] if reg_now else None)
         scalp_sig, _ = strat.build_signal(d4, d1, de, scfg, levels, sess_mask, market_ok, ctx=ctx, futures=futures)
         scalp_sig["min_agreement_effective"] = round(scfg.min_agreement, 1)
+        scalp_sig["regime"] = sig.get("regime")
         scalp_sig["entry_check"] = strat.entry_check(scalp_sig.get("direction"), scalp_sig.get("entry_price"), scalp_sig.get("stop_loss"),
                                                      scalp_sig.get("take_profit"), price)
     if not market_ok:
@@ -577,6 +598,8 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
                         db.rollback()
 
             for (style, ts_), cand in sorted(cands.items(), key=lambda kv: kv[0][1]):
+                if not cand.get("regime"):
+                    cand["regime"] = sig.get("regime")            # approximation for candles found late: the market regime changes slowly
                 if db.query(models.SignalRecord.id).filter(
                         models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
                         models.SignalRecord.entry_interval == entry_interval,
@@ -586,6 +609,7 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
                 age = int(cand.get("age_bars", 0) or 0)
                 st = _peek_outcome(symbol, cand, step) if age > 0 else None
                 resolved = bool(st and st["status"] in ("won", "lost", "breakeven"))
+                ok, why = True, ""
                 if not resolved:
                     running = db.query(models.SignalRecord).filter(
                         models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
@@ -594,28 +618,45 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
                         [{"direction": r_.direction, "entry": r_.entry_price, "plan": _jload(r_.plan_json, {})} for r_ in running],
                         {"direction": cand["direction"], "entry": cand["entry_price"], "sl": cand["stop_loss"], "zone": cand.get("zone")},
                         MAX_OPEN_PER_SYMBOL)
-                    if ok and not cand.get("reentry"):
-                        cool = strat._tf_scale(step, strat.Cfg.cooldown_bars) * step
-                        lost = db.query(models.SignalRecord).filter(
-                            models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
-                            models.SignalRecord.direction == cand["direction"], models.SignalRecord.status == "lost",
-                            models.SignalRecord.closed_at != None).order_by(desc(models.SignalRecord.closed_at)).first()   # noqa: E711
-                        if lost is not None:
-                            lt = int(lost.closed_at.replace(tzinfo=timezone.utc).timestamp())
-                            ct = int(cand["candle_ts"])
-                            if lt <= ct < lt + cool:
-                                ok, why = False, "cool-down: the last same-direction trade just stopped out"
-                    if ok and cfg.daily_stop > 0:
-                        day0 = int(time.time()) - int(time.time()) % 86400
-                        n_lost = db.query(models.SignalRecord.id).filter(
-                            models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
-                            models.SignalRecord.status == "lost", models.SignalRecord.closed_at != None,   # noqa: E711
-                            models.SignalRecord.closed_at >= datetime.fromtimestamp(day0, timezone.utc).replace(tzinfo=None)).count()
-                        if n_lost >= cfg.daily_stop:
-                            ok, why = False, f"daily stop: {n_lost} stop-outs on {symbol} today - done for the day"
-                    if not ok:
-                        skipped.append(why)
-                        continue
+                # v14: these checks now also cover triggers the catch-up scan finds AFTER they resolved. Before, those skipped every guard,
+                # so one idea could be recorded twice (swing + scalp) and both showed as a loss.
+                if ok and not cand.get("reentry"):
+                    ct = int(cand["candle_ts"])
+                    hist = [{"direction": r_.direction, "entry": r_.entry_price, "sl": r_.stop_loss, "zone": _jload(r_.plan_json, {}).get("zone"),
+                             "ts": int(r_.trigger_ts or 0), "result": "loss" if r_.status == "lost" else "open" if r_.status == "open" else "win"}
+                            for r_ in db.query(models.SignalRecord).filter(
+                                models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
+                                models.SignalRecord.direction == cand["direction"],
+                                models.SignalRecord.trigger_ts >= ct - trades.BURN_HOURS * 3600,
+                                models.SignalRecord.trigger_ts <= ct).all()]
+                    why_r = trades.repeat_block(cand["direction"], cand["entry_price"], cand["stop_loss"], cand.get("zone"), ct, hist)
+                    if why_r:
+                        ok, why = False, why_r
+                if ok and not cand.get("reentry"):
+                    cool = strat._tf_scale(step, strat.Cfg.cooldown_bars) * step
+                    lost = db.query(models.SignalRecord).filter(
+                        models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
+                        models.SignalRecord.direction == cand["direction"], models.SignalRecord.status == "lost",
+                        models.SignalRecord.closed_at != None).order_by(desc(models.SignalRecord.closed_at)).first()   # noqa: E711
+                    if lost is not None:
+                        lt = int(lost.closed_at.replace(tzinfo=timezone.utc).timestamp())
+                        ct = int(cand["candle_ts"])
+                        if lt <= ct < lt + cool:
+                            ok, why = False, "cool-down: the last same-direction trade just stopped out"
+                if ok and cfg.daily_stop > 0:
+                    ct = int(cand["candle_ts"])
+                    day0 = ct - ct % 86400
+                    n_lost = db.query(models.SignalRecord.id).filter(
+                        models.SignalRecord.user_id == user.id, models.SignalRecord.symbol == symbol,
+                        models.SignalRecord.status == "lost", models.SignalRecord.closed_at != None,   # noqa: E711
+                        models.SignalRecord.closed_at >= datetime.fromtimestamp(day0, timezone.utc).replace(tzinfo=None),
+                        models.SignalRecord.closed_at < datetime.fromtimestamp(day0 + 86400, timezone.utc).replace(tzinfo=None)).count()
+                    if n_lost >= cfg.daily_stop:
+                        ok, why = False, f"daily stop: {n_lost} stop-outs on {symbol} today - done for the day"
+                if not ok:
+                    skipped.append(why)
+                    continue
+                if not resolved:
                     moved = float(cand.get("moved_r", 0.0))
                     if abs(moved) >= strat.MAX_ENTRY_DRIFT_R and age > 0:
                         continue                                         # it already ran away from the entry: not actionable (same limit as the backtest)

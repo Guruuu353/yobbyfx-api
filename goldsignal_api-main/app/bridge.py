@@ -72,6 +72,9 @@ DEFAULTS: dict = {
     "expire_min": 10, "be_at_r": 1.0, "price_mode": "relative", "max_drift_r": 0.5, "max_spread_pts": 0, "slippage_pts": 30, "minlot_x": 1.5,
     "demo_only": True,
     "entry_mode": "market",         # v13: market = enter at once | limit = rest a pending order at the retest price | both = half of each
+    "learned_veto": True,           # v14: skip a signal the brain has LEARNED (>= 30 closed trades) usually does not work: average below 0R or under 38% worked
+    "probation_trades": 20,         # v14: the first N finished bridge trades use half the risk (0 = off): a new bot has to earn full size
+    "allow_position": False,        # v14: send LONG-TERM signals (weeks-long position trades) to MT5. Off by default; they use half the risk and no quick-exit management
     "guard": True,                  # v13: circuit breaker - pause new trades after a clearly bad run of finished bridge trades
     "max_same_ccy": 2,              # v13: at most this many open trades on the same side of one currency (0 = off). BUY EURUSD + BUY GBPUSD = 2 x short USD
     # --- v2 early entries: the brain reads a setup before the candle-close signal -> enter on the live MT5 price
@@ -129,6 +132,9 @@ def clean_config(raw: dict | None, base: dict | None = None) -> dict:
     out["daily_loss_r"] = _num(raw.get("daily_loss_r", out["daily_loss_r"]), 0, 50, out["daily_loss_r"])
     out["expire_min"] = _num(raw.get("expire_min", out["expire_min"]), 1, 120, out["expire_min"], int)
     out["guard"] = bool(raw.get("guard", out["guard"]))
+    out["allow_position"] = bool(raw.get("allow_position", out["allow_position"]))
+    out["learned_veto"] = bool(raw.get("learned_veto", out["learned_veto"]))
+    out["probation_trades"] = _num(raw.get("probation_trades", out["probation_trades"]), 0, 200, out["probation_trades"], int)
     out["max_same_ccy"] = _num(raw.get("max_same_ccy", out["max_same_ccy"]), 0, 8, out["max_same_ccy"], int)
     out["be_at_r"] = _num(raw.get("be_at_r", out["be_at_r"]), 0, 5, out["be_at_r"])
     out["max_drift_r"] = _num(raw.get("max_drift_r", out["max_drift_r"]), 0.05, 3, out["max_drift_r"])
@@ -358,7 +364,7 @@ def wants_brain(db, user_id: int) -> bool:
     if row is None:
         return False
     cfg = config_of(row)
-    return cfg["mode"] != "off" and (cfg["min_brain"] > 0 or cfg["early_enabled"])
+    return cfg["mode"] != "off" and (cfg["min_brain"] > 0 or cfg["early_enabled"] or bool(cfg.get("learned_veto", True)))
 
 
 # ------------------------------------------------------------------------------------------------ orders from signals
@@ -415,9 +421,11 @@ def evaluate(db, user_id: int, cfg: dict, rec, age_bars: int, brain_score: float
              bypass_pair: bool = False) -> tuple[bool, str]:
     """May this signal become an order? Returns (ok, why-not). bypass_pair: a top-up of an early trade on the same pair."""
     style = (rec.style or "swing").lower()
+    if style == "position" and not cfg.get("allow_position"):
+        return False, "Long-term trades are not sent to MT5 (turn on 'Long-term trades' in the MT5 bridge options)"
     if style == "scalp" and not cfg["allow_scalp"]:
         return False, "Scalps are switched off in Expert options"
-    if style != "scalp" and not cfg["allow_swing"]:
+    if style not in ("scalp", "position") and not cfg["allow_swing"]:
         return False, "Swing trades are switched off in Expert options"
     if not cfg["allow_counter"] and rec.bias_4h in ("bullish", "bearish"):
         with_trend = (rec.direction == "BUY") == (rec.bias_4h == "bullish")
@@ -427,7 +435,7 @@ def evaluate(db, user_id: int, cfg: dict, rec, age_bars: int, brain_score: float
         return False, f"Grade {rec.grade} is below your minimum ({cfg['min_grade']})"
     if age_bars > cfg["max_age_bars"]:
         return False, f"Signal is {age_bars} candles old (limit {cfg['max_age_bars']}) - too late to enter"
-    if cfg["min_brain"] > 0:
+    if cfg["min_brain"] > 0 and style != "position":
         if not has_brain or brain_score is None:
             return False, "No brain read for this signal (late catch-up) while a minimum brain score is set"
         if brain_score < cfg["min_brain"]:
@@ -479,6 +487,11 @@ def on_signal(db, user, rec: models.SignalRecord, age_bars: int = 0, brain: dict
     if brain and brain.get("sides") and rec.direction in brain["sides"]:
         bscore = brain["sides"][rec.direction].get("brain_score")
     ok, why = evaluate(db, user.id, cfg, rec, age_bars, bscore, brain is not None)
+    if ok and cfg.get("learned_veto", True) and brain and brain.get("sides") and rec.direction in brain["sides"]:
+        ex_ = brain["sides"][rec.direction].get("expect") or {}
+        if ex_.get("ready") and ((ex_.get("exp_r") is not None and ex_["exp_r"] < -0.05) or (ex_.get("p_win") is not None and ex_["p_win"] < 38)):
+            ok, why = False, (f"Brain veto: after {ex_.get('n')} closed trades, setups like this worked {ex_.get('p_win')}% of the time "
+                              f"(average {ex_.get('exp_r'):+}R) - skipped")
     now = utcnow()
     o = models.BridgeOrder(
         user_id=user.id, signal_id=rec.id, symbol=rec.symbol, broker_symbol=broker_symbol(cfg, rec.symbol), direction=rec.direction,
@@ -486,6 +499,13 @@ def on_signal(db, user, rec: models.SignalRecord, age_bars: int = 0, brain: dict
         sl_dist=abs(rec.entry_price - rec.stop_loss), tp_dist=abs(rec.take_profit - rec.entry_price),
         risk_pct=cfg["risk_pct"] if cfg["lot_mode"] == "risk" else None, lots=cfg["lots"] if cfg["lot_mode"] == "fixed" else None,
         created_at=now, expires_at=now + timedelta(minutes=cfg["expire_min"]))
+    pt_ = int(cfg.get("probation_trades", 0) or 0)
+    if ok and pt_ > 0 and db.query(models.BridgeOrder.id).filter(models.BridgeOrder.user_id == user.id, models.BridgeOrder.status == "closed").count() < pt_:
+        o.risk_pct = o.risk_pct * 0.5 if o.risk_pct else None                   # probation: half size until the bot has finished N trades
+        o.lots = o.lots * 0.5 if o.lots else None
+    if ok and (rec.style or "") == "position":
+        o.risk_pct = o.risk_pct * 0.5 if o.risk_pct else None                  # a weeks-long trade risks half of a short one
+        o.lots = o.lots * 0.5 if o.lots else None
     lim = limit_plan(cfg, rec) if ok else None
     leg2 = None
     if lim and cfg["entry_mode"] == "both":
@@ -812,6 +832,8 @@ def _manage(db, row, cfg: dict) -> None:
                                                  models.BridgeOrder.close_requested != True).all():     # noqa: E712
         if not (o.fill_price and o.price_now and o.sl_dist):
             continue
+        if (o.style or "") == "position":
+            continue                                              # long-term trade: the broker-side SL / TP do the work, no 15m-scale quick exits
         if o.cmd_sl is not None and (o.cmd_tries or 0) < 6:       # a change is still on its way: let it land first
             continue
         brain = BRAIN.get((row.user_id, o.symbol))

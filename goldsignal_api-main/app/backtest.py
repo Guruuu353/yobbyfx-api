@@ -178,7 +178,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                  df_1h: pd.DataFrame | None = None, breakeven_at_r: float = 1.0, style: str = "swing",
                  max_open: int = 1, spread: float = 0.0, slippage: float = 0.0, fill: str = "next_open",
                  collect_previews: bool = False, news_windows=(), amd_mode: str = "confirm", quality: str = "standard",
-                 daily_stop: int = 2, smc: str = "confirm", mgmt: dict | None = None, reentry: bool = True, entry_mode: str = "market", **cfg_extra) -> dict:
+                 daily_stop: int = 2, smc: str = "confirm", mgmt: dict | None = None, reentry: bool = True, entry_mode: str = "market", auto_regime: bool = False, **cfg_extra) -> dict:
     """df_1h: real hourly history used to build the 1H/4H context, exactly like the live engine. Without it the
     1H/4H bars are derived from the entry candles.
     breakeven_at_r: once a trade is this many R in favor, its stop moves to entry (0 disables it).
@@ -194,6 +194,19 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     cfg = Cfg(rr=risk_reward, min_agreement=eff_min, sessions_only=sessions_only, entry_seconds=step,
               entry_interval=entry_interval, breakeven_at_r=breakeven_at_r, style=style, news_windows=tuple(news_windows or ()), spread=spread, amd_mode=amd_mode, quality=quality,
               daily_stop=daily_stop, smc=smc, **flags)
+    cfgs, mgmts, re_on = {}, {}, {}
+    if auto_regime:                       # v14: one Cfg / exit rule per market regime; each candle uses the regime it is in
+        from . import regime as _rg
+        from . import trades as _trm
+        for reg_ in (_rg.TREND, _rg.RANGE, _rg.VOLATILE):
+            ov = _rg.cfg_overrides(reg_)
+            cfgs[reg_] = Cfg(rr=risk_reward, min_agreement=eff_min, sessions_only=sessions_only, entry_seconds=step, entry_interval=entry_interval,
+                             breakeven_at_r=breakeven_at_r, style=style, news_windows=tuple(news_windows or ()), spread=spread,
+                             daily_stop=daily_stop, **{**flags, **ov})
+            mgmts[reg_] = _trm.mgmt_of({"mode": _rg.preset(reg_)["exit"], "early_exit": False})
+            re_on[reg_] = bool(_rg.preset(reg_)["reentry"]) and reentry
+        reg_counts = {k: 0 for k in cfgs}
+    mgmt_now, reentry_now = mgmt, reentry
     df1 = df_1h if df_1h is not None else _resample_1h(df_entry)
     df4 = resample_ohlc(df1, "4h", symbol)
     end1 = df1.index.as_unit("s").asi8 + 3600
@@ -219,6 +232,9 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     last_prev: dict[tuple, int] = {}
     reclaim_q: list[dict] = []          # stopped-out trades that may get ONE stop-hunt re-entry (reentry.py)
     skipped["reentry"] = 0
+    skipped["repeat"] = 0
+    zone_hist: list[dict] = []          # trades taken so far: direction, entry, sl, zone, ts, result (for trades.repeat_block)
+    from .trades import repeat_block as _tr_repeat
     skipped["limit_missed"] = 0
     gate_blocks: dict[str, int] = {}                  # v13.1: which rule stopped a candle that had a zone tap AND a trigger (why "no trades")
     missed_limit: list[dict] = []        # signals whose limit never filled, valued as if they had been taken at the market
@@ -239,6 +255,10 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
         if len(open_ts) >= max_open and not collect_previews:
             continue
 
+        if auto_regime:
+            reg_i = _rg.classify(be, i)["regime"]
+            cfg, mgmt_now, reentry_now = cfgs[reg_i], mgmts[reg_i], re_on[reg_i]
+            reg_counts[reg_i] += 1
         k1, k4 = int(np.searchsorted(end1, T, side="right")), int(np.searchsorted(end4, T, side="right"))
         if k1 < MIN_BARS["1h"] or k4 < MIN_BARS["4h"]:
             continue
@@ -252,7 +272,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
         elif h4.trend == 0 or h1.trend != h4.trend:
             continue
         res = None
-        if reentry and reclaim_q:
+        if reentry_now and reclaim_q:
             reclaim_q[:] = [q for q in reclaim_q if i - 1 <= q["_j0"] + _re.window_bars(step) + 1]
             for q in list(reclaim_q):
                 if q["_j0"] >= i:
@@ -301,7 +321,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                     ms = _tr.replay({"direction": direction, "entry": m_entry, "sl": sl, "tp": tp, "start_ts": int(ts_arr[i + 1])},
                                     ts_arr[i + 1:i + 1 + EXPIRE_SECONDS // step], o_arr[i + 1:i + 1 + EXPIRE_SECONDS // step],
                                     h_arr[i + 1:i + 1 + EXPIRE_SECONDS // step], l_arr[i + 1:i + 1 + EXPIRE_SECONDS // step],
-                                    c_arr[i + 1:i + 1 + EXPIRE_SECONDS // step], be_at=breakeven_at_r, mgmt=mgmt)
+                                    c_arr[i + 1:i + 1 + EXPIRE_SECONDS // step], be_at=breakeven_at_r, mgmt=mgmt_now)
                     if ms["status"] in ("won", "lost", "breakeven"):
                         missed_limit.append({"ts": int(ts_arr[i]), "result": ms["status"], "r": float(ms["result_r"] or 0.0)})
                 continue
@@ -323,6 +343,11 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
             skipped["missed_fill"] += 1
             continue
         is_re = bool(res.get("reentry"))
+        if not is_re and zone_hist:           # v14: do not take a zone / level that already stopped us out (or an idea already open) again
+            why_r = _tr_repeat(direction, sig_entry, sl, res.get("zone"), int(ts_arr[i]), zone_hist)
+            if why_r:
+                skipped["repeat"] += 1
+                continue
         if cool_s and not is_re and direction in last_loss and last_loss[direction] <= int(ts_arr[i]) < last_loss[direction] + cool_s:
             skipped["cooldown"] += 1
             continue
@@ -340,7 +365,8 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                 "trade_type": res.get("trade_type"), "amd": res.get("amd_tag"), "confirms": res.get("confirm_count"),
                 "smc": ({k: (bool(v) if k in ("fresh", "disp", "htf", "idm", "breaker") else v) for k, v in res["smc"].items() if k != "zone_touches"}
                         if res.get("smc") else None),
-                "confirmations": res.get("confirmations"), "headline": res.get("headline"), "reentry": is_re, "limit": limited}
+                "confirmations": res.get("confirmations"), "headline": res.get("headline"), "reentry": is_re, "limit": limited,
+                "regime": reg_i if auto_regime else None}
         if open_ts:
             ok, _why = can_open([{"direction": t["direction"], "entry": t["entry"], "sl": t["sl"]} for t in open_ts],
                                 {"direction": direction, "entry": entry, "sl": sl}, max_open=max_open)
@@ -353,7 +379,7 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
         end_i = int(np.searchsorted(ts_arr, stop_at, side="right"))
         sl_ = slice(start_i, max(end_i, start_i + 1))
         st = _tr.replay({"direction": direction, "entry": entry, "sl": sl, "tp": tp, "start_ts": int(ts_arr[start_i])},
-                        ts_arr[sl_], o_arr[sl_], h_arr[sl_], l_arr[sl_], c_arr[sl_], be_at=breakeven_at_r, mgmt=mgmt)
+                        ts_arr[sl_], o_arr[sl_], h_arr[sl_], l_arr[sl_], c_arr[sl_], be_at=breakeven_at_r, mgmt=mgmt_now)
         cost_r = cost_price / risk if cost_price else 0.0
         cand["cost_r"] = round(cost_r, 3)
         cand["be_moved"] = bool(st["be_moved"])
@@ -377,9 +403,14 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
             cand["r"] = 0.0
         if cand["result"] == "loss":
             last_loss[direction] = max(last_loss.get(direction, 0), int(cand["exit_ts"]))
-            if reentry and not is_re and cand.get("exit_kind") == "stop":      # only a real stop-out (a possible raid) earns a second look
+            if reentry_now and not is_re and cand.get("exit_kind") == "stop":      # only a real stop-out (a possible raid) earns a second look
                 reclaim_q.append({"direction": direction, "entry": entry, "sl": sl, "exit_ts": int(cand["exit_ts"]), "agreement": cand["agreement"],
                                   "grade": cand["grade"], "style": style, "_j0": int(np.searchsorted(ts_arr, int(cand["exit_ts"]), side="left"))})
+        zone_hist.append({"direction": direction, "entry": sig_entry, "sl": sl, "zone": res.get("zone"), "ts": int(ts_arr[i]),
+                          "result": "loss" if cand["result"] == "loss" else ("open" if cand["result"] == "open" else "win"),
+                          "exit_ts": cand.get("exit_ts")})
+        if len(zone_hist) > 60:
+            del zone_hist[:20]
         trades.append(cand)
         open_ts.append(cand)
 
@@ -401,6 +432,11 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     out["mgmt"] = (mgmt or {"mode": "classic"}).get("mode", "classic")
     out["reentries"] = sum(1 for t in trades if t.get("reentry"))
     out["entry_mode"] = entry_mode
+    out["auto_regime"] = bool(auto_regime)
+    if auto_regime:
+        tot_ = max(1, sum(reg_counts.values()))
+        out["regimes"] = {k: {"share_pct": round(100.0 * v / tot_), "trades": sum(1 for t in trades if t.get("regime") == k),
+                              "net_r": round(sum(t.get("r", 0.0) for t in trades if t.get("regime") == k and t.get("result") in ("win", "loss", "breakeven")), 2)} for k, v in reg_counts.items()}
     if entry_mode == "limit":
         filled = sum(1 for t in trades if t.get("limit"))
         out["limit"] = {"filled": filled, "missed": len(missed_limit) + max(0, skipped["limit_missed"] - len(missed_limit)),

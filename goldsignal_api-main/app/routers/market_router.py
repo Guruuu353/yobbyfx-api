@@ -361,6 +361,23 @@ def position_view(symbols: str = Query("", description="comma separated app symb
     return pos._plain({"pairs": out, "ideas": flat, "errors": errors, "min_rr": pos.MIN_RR})
 
 
+@router.post("/position/scan")
+def position_scan(symbols: str = Query("", description="comma separated app symbols; empty = My pairs"),
+                  user: models.User = Depends(auth.get_current_user)):
+    """Turn the long-term ideas that are ready RIGHT NOW into tracked signals (and MT5 orders if 'Long-term trades' is on in the bridge)."""
+    from .. import longsig
+    from ..database import SessionLocal
+    from .. import bridge as bridge_mod
+    db = SessionLocal()
+    try:
+        syms = [x.strip() for x in symbols.split(",") if x.strip()] or list(bridge_mod.my_pairs(db, user.id) or list(bridge_mod.KNOWN)[:12])
+        u = db.get(models.User, user.id)
+        res = longsig.scan(db, u, syms[:16])
+    finally:
+        db.close()
+    return {"results": res, "note": "Only ideas with status 'Enter now' (best grade, structure aligned, price in the zone, >= 2.5R left) become signals."}
+
+
 @router.get("/position/track")
 def position_track(symbol: str, horizon: Literal["week", "month"] = "week", user: models.User = Depends(auth.get_current_user)):
     """How this pair's long-term calls would have worked over the stored daily history (point-in-time, no look-ahead)."""
