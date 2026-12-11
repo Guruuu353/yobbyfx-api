@@ -127,6 +127,8 @@ def walk_forward(rows: list[dict]) -> dict:
 
 VETO_MIN_N = 25
 VETO_MAX_AVG = -0.25
+VETO_MAX_COVER = 0.30      # a clue present in more than 30% of trades is too broad to avoid
+PROVEN_MIN_AVG = 0.15
 
 
 def veto_test(rows: list[dict]) -> dict:
@@ -146,7 +148,7 @@ def veto_test(rows: list[dict]) -> dict:
             acc.setdefault(f, []).append((i, float(r["r"])))
     bad = []
     for f, v in acc.items():
-        if len(v) < VETO_MIN_N:
+        if len(v) < VETO_MIN_N or len(v) > VETO_MAX_COVER * len(train):      # too broad (e.g. "BUY trades") tells us nothing
             continue
         a, b = [x for i, x in v if i < half], [x for i, x in v if i >= half]
         avg = sum(x for _, x in v) / len(v)
@@ -166,3 +168,42 @@ def veto_test(rows: list[dict]) -> dict:
                      "The avoid list, built only from earlier trades, " + ("did improve the later trades but they are still not reliably profitable: it cuts losses, it does not create a winner." if better
                                                                           else "did not improve the later trades: those conditions were not reliably bad.")
                      if bad else "No condition was clearly and consistently bad in the earlier trades, so there is nothing to avoid yet.")}
+
+
+def proven_test(rows: list[dict]) -> dict:
+    """The mirror of the avoid list: conditions that WON clearly and in both halves of the earliest 60% of trades (25+ trades, avg >= +0.15R, not too broad).
+    Then take only the later 40% of trades that have at least one of them, and compare with taking all. Nothing from the later trades builds the list."""
+    rows = sorted([r for r in rows if r.get("f")], key=lambda r: r.get("t") or 0)
+    n = len(rows)
+    if n < 120:
+        return {"ready": False, "note": f"Only {n} trades - need about 120+ to test a proven list."}
+    cut = int(n * TRAIN_FRAC)
+    train, test = rows[:cut], rows[cut:]
+    half = len(train) // 2
+    acc: dict[str, list[tuple[int, float]]] = {}
+    for i, r in enumerate(train):
+        for f in set(r["f"]):
+            acc.setdefault(f, []).append((i, float(r["r"])))
+    good = []
+    for f, v in acc.items():
+        if len(v) < VETO_MIN_N or len(v) > VETO_MAX_COVER * len(train):
+            continue
+        a, b = [x for i, x in v if i < half], [x for i, x in v if i >= half]
+        avg = sum(x for _, x in v) / len(v)
+        if avg >= PROVEN_MIN_AVG and a and b and sum(a) / len(a) > 0 and sum(b) / len(b) > 0:
+            good.append({"clue": f, "text": learn.feat_text(f), "n": len(v), "avg_r": round(avg, 3)})
+    good.sort(key=lambda x: -x["avg_r"])
+    gs = {g["clue"] for g in good}
+    kept = [float(r["r"]) for r in test if set(r["f"]) & gs]
+    rest = [float(r["r"]) for r in test if not (set(r["f"]) & gs)]
+    allr = [float(r["r"]) for r in test]
+    if not good:
+        return {"ready": True, "good": [], "n_test": len(test), "validated": False, "improves": False, "note": "No condition won clearly and consistently in the earlier trades, so there is nothing to lean on yet."}
+    p = lab._boot(kept)[0] if kept else 0.0
+    am = sum(allr) / len(allr)
+    km = sum(kept) / len(kept) if kept else 0.0
+    ok = bool(len(kept) >= MIN_KEPT and km > PROVEN_MIN_AVG / 3 and km > am and p >= 0.85)
+    return {"ready": True, "good": good[:12], "n_test": len(test), "all": _stat(allr), "kept": _stat(kept), "rest": _stat(rest), "p_edge": round(p, 3), "validated": ok,
+            "improves": bool(kept and km > am),
+            "note": ("Trades with these winning conditions, chosen only from earlier trades, kept winning on the later ones, reliably so: the first real lead. Confirm on a demo account." if ok else
+                     "Trades with these conditions did " + ("better on the later trades but not reliably enough yet." if kept and km > am else "not do better on the later trades: the earlier wins were luck."))}

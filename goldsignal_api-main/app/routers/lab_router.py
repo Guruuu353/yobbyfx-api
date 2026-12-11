@@ -271,7 +271,7 @@ def _edge_body(db: Session, user_id: int, body: EdgeIn, progress=None) -> dict:
         pp["net_r"] = round(pp["net_r"] + sum(float(t["r"]) for t in cl), 2)
     out = {"pairs": [{"symbol": k, **v} for k, v in per_pair.items()], "skipped_pairs": notes, "interval": body.entry_interval, "period": body.period,
            "n_trades": len(trades_all), "grade": edge.grade_table(trades_all), "hunt": edge.hunt_stats(trades_all),
-           "conditions": edge.condition_table(rows), "walk_forward": edge.walk_forward(rows), "veto": edge.veto_test(rows),
+           "conditions": edge.condition_table(rows), "walk_forward": edge.walk_forward(rows), "veto": edge.veto_test(rows), "proven": edge.proven_test(rows),
            "basis": "Loose rules (agreement from 60%, precision off) so there are enough trades to learn from; both swing and scalp; costs included."}
     db.add(models.LabRun(user_id=user_id, symbol="EDGE", interval=body.entry_interval, recommended="validated" if out["walk_forward"].get("validated") else None,
                          result_json=json.dumps(out, default=str)))

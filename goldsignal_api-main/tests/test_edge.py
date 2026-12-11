@@ -69,3 +69,19 @@ def test_veto_list_helps_when_a_bad_clue_is_real_and_not_when_it_is_noise():
     assert v["ready"] and v["avoid"] and v["avoid"][0]["clue"] == "pair:GBPUSD" and v["improves"] and v["kept"]["avg_r"] > v["all"]["avg_r"]
     assert not edge.veto_test(rows(False))["validated"]
     assert edge.veto_test(rows(True)[:40])["ready"] is False
+
+
+def test_proven_list_needs_a_consistent_winner_and_rejects_noise():
+    rnd = random.Random(4)
+
+    def rows(real):
+        out = []
+        for i in range(500):
+            good = rnd.random() < 0.25
+            win = rnd.random() < ((0.55 if good else 0.30) if real else 0.35)
+            out.append({"f": ["dir:BUY", "pair:AUDUSD" if good else "pair:GBPUSD"], "r": 2.0 if win else -1.0, "t": i})
+        return out
+    v = edge.proven_test(rows(True))
+    assert v["ready"] and v["good"] and v["good"][0]["clue"] == "pair:AUDUSD" and v["improves"]
+    assert not edge.proven_test(rows(False))["validated"]
+    assert all(g["clue"] != "dir:BUY" for g in v["good"])            # present in every trade: too broad
