@@ -53,3 +53,19 @@ def test_bt_extra_buckets():
          "feat": {"reg": "trend", "with_h4": True, "with_h1": False, "risk_atr": 1.0, "atr_ratio": 1.4, "adx": 30, "dow": 4, "pair": "EURUSD=X"}}
     f = learn.bt_extra(t)
     assert {"reg:trend", "h4:with", "h1:not", "stop:normal", "atr:hot", "adx:strong", "rr:2to3", "dow:fri", "pair:EURUSD", "smc:fresh"} <= set(f)
+
+
+def test_veto_list_helps_when_a_bad_clue_is_real_and_not_when_it_is_noise():
+    rnd = random.Random(9)
+
+    def rows(real):
+        out = []
+        for i in range(500):
+            bad = rnd.random() < 0.25
+            win = rnd.random() < ((0.15 if bad else 0.45) if real else 0.35)
+            out.append({"f": ["dir:BUY", "pair:GBPUSD" if bad else "pair:AUDUSD"], "r": 2.0 if win else -1.0, "t": i})
+        return out
+    v = edge.veto_test(rows(True))
+    assert v["ready"] and v["avoid"] and v["avoid"][0]["clue"] == "pair:GBPUSD" and v["improves"] and v["kept"]["avg_r"] > v["all"]["avg_r"]
+    assert not edge.veto_test(rows(False))["validated"]
+    assert edge.veto_test(rows(True)[:40])["ready"] is False

@@ -123,3 +123,46 @@ def walk_forward(rows: list[dict]) -> dict:
                      if verdict_ok else
                      "On trades it had never seen, the model's top picks did NOT make reliably more than the rest. The conditions the engine can see do not yet separate winners from losers well enough to filter on - "
                      "so a 'learned' filter would be a guess. More history / more pairs, or new kinds of information, are what would change this.")}
+
+
+VETO_MIN_N = 25
+VETO_MAX_AVG = -0.25
+
+
+def veto_test(rows: list[dict]) -> dict:
+    """The simplest learnable thing: an AVOID list. From the earliest 60% of trades, collect conditions that were clearly bad (>= 25 trades, average
+    <= -0.25R, bad in BOTH halves of that training period). Then take only the later 40% of trades that have none of them and compare with taking all.
+    Nothing from the later trades is used to build the list."""
+    rows = sorted([r for r in rows if r.get("f")], key=lambda r: r.get("t") or 0)
+    n = len(rows)
+    if n < 120:
+        return {"ready": False, "note": f"Only {n} trades - need about 120+ to test an avoid list."}
+    cut = int(n * TRAIN_FRAC)
+    train, test = rows[:cut], rows[cut:]
+    half = len(train) // 2
+    acc: dict[str, list[tuple[int, float]]] = {}
+    for i, r in enumerate(train):
+        for f in set(r["f"]):
+            acc.setdefault(f, []).append((i, float(r["r"])))
+    bad = []
+    for f, v in acc.items():
+        if len(v) < VETO_MIN_N:
+            continue
+        a, b = [x for i, x in v if i < half], [x for i, x in v if i >= half]
+        avg = sum(x for _, x in v) / len(v)
+        if avg <= VETO_MAX_AVG and a and b and sum(a) / len(a) < 0 and sum(b) / len(b) < 0:
+            bad.append({"clue": f, "text": learn.feat_text(f), "n": len(v), "avg_r": round(avg, 3)})
+    bad.sort(key=lambda x: x["avg_r"])
+    badset = {b["clue"] for b in bad}
+    kept = [float(r["r"]) for r in test if not (set(r["f"]) & badset)]
+    dropped = [float(r["r"]) for r in test if set(r["f"]) & badset]
+    allr = [float(r["r"]) for r in test]
+    p = lab._boot(kept)[0] if kept else 0.0
+    ok = bool(bad and len(kept) >= MIN_KEPT and sum(kept) / len(kept) > sum(allr) / len(allr) and sum(kept) / len(kept) > 0.0 and p >= 0.85)
+    better = bool(bad and kept and sum(kept) / len(kept) > sum(allr) / len(allr))
+    return {"ready": True, "avoid": bad[:12], "n_test": len(test), "all": _stat(allr), "kept": _stat(kept), "dropped": _stat(dropped), "p_edge": round(p, 3),
+            "validated": ok, "improves": better,
+            "note": ("The avoid list, built only from earlier trades, kept the later trades profitable and reliably so: worth using, and worth confirming on a demo account." if ok else
+                     "The avoid list, built only from earlier trades, " + ("did improve the later trades but they are still not reliably profitable: it cuts losses, it does not create a winner." if better
+                                                                          else "did not improve the later trades: those conditions were not reliably bad.")
+                     if bad else "No condition was clearly and consistently bad in the earlier trades, so there is nothing to avoid yet.")}

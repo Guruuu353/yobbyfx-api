@@ -315,7 +315,8 @@ def repeat_block(direction: str, entry: float, sl: float, zone, ts: int, history
         if age < 0:
             continue
         same_zone = zk is not None and zone_key(h.get("zone")) == zk
-        same_level = abs(float(h["entry"]) - float(entry)) < 0.5 * risk
+        h_risk = abs(float(h["entry"]) - float(h["sl"])) if h.get("sl") is not None else 0.0
+        same_level = abs(float(h["entry"]) - float(entry)) < 0.5 * max(risk, h_risk)     # "same level" by the wider of the two stops
         res_ = h.get("result")
         if h.get("exit_ts") is not None and int(h["exit_ts"]) > ts:
             res_ = "open"                                   # not finished yet at the time of this signal: no hindsight
