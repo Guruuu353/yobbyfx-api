@@ -4,6 +4,7 @@ import logging
 import threading
 import time
 import uuid
+from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from typing import List
 
@@ -47,6 +48,13 @@ def _prepare(payload: schemas.BacktestRequest):
         raise HTTPException(503, detail={"message": str(e), "diagnostics": e.diagnostics})
     df = drop_incomplete(df, payload.entry_interval)
     df1 = drop_incomplete(df1, "1h")
+    try:                                   # v14: honour the requested window (the store can hold far more: a '1y' run was silently using 525 days = slower)
+        from ..data_fetcher import period_days
+        want = period_days(period)
+        if len(df) and (df.index[-1] - df.index[0]).days > want * 1.05 + 1:
+            df = df[df.index >= df.index[-1] - timedelta(days=want)]
+    except ValueError:
+        pass
     if len(df) < 600:
         raise HTTPException(400, f"Only {len(df)} bars available - need at least 600 for a meaningful backtest.")
     return period, df, df1

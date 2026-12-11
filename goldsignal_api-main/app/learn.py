@@ -130,12 +130,45 @@ def row_from_record(rec, weight: float = 1.0, src: str = "live") -> dict | None:
             "mae": float(rec.min_r) if rec.min_r is not None else None, "hrs": hrs, "t": t, "w": weight, "src": src}
 
 
+def bt_extra(t: dict) -> list[str]:
+    """Extra clues a backtest trade carries (the conditions when it was taken). Bucketed so a clue means something with ~100 trades."""
+    f = t.get("feat") or {}
+    out: list[str] = []
+    if not f:
+        return out
+    out.append("reg:" + str(f.get("reg")))
+    out.append("h4:" + ("with" if f.get("with_h4") else "not"))
+    out.append("h1:" + ("with" if f.get("with_h1") else "not"))
+    ra = f.get("risk_atr")
+    if ra is not None:
+        out.append("stop:" + ("tight" if ra < 0.8 else "normal" if ra <= 1.6 else "wide"))
+    ar = f.get("atr_ratio")
+    if ar is not None:
+        out.append("atr:" + ("quiet" if ar < 0.8 else "normal" if ar < 1.3 else "hot"))
+    adx = f.get("adx")
+    if adx is not None:
+        out.append("adx:" + ("weak" if adx < 18 else "mid" if adx < 28 else "strong"))
+    rr = t.get("reward_r")
+    if rr is not None:
+        out.append("rr:" + ("lt2" if rr < 2 else "2to3" if rr < 3 else "3plus"))
+    if f.get("dow") is not None:
+        out.append("dow:" + ("mon-tue" if f["dow"] < 2 else "wed-thu" if f["dow"] < 4 else "fri"))
+    if f.get("pair"):
+        out.append("pair:" + str(f["pair"]).replace("=X", ""))
+    if t.get("amd"):
+        out.append("amd:" + str(t["amd"])[:14])
+    for k, v in (t.get("smc") or {}).items():
+        if v is True:
+            out.append("smc:" + k)
+    return out
+
+
 def row_from_bt(t: dict, step_s: int, weight: float = 0.5) -> dict | None:
     """A backtest trade -> a training row (weighted below live ones: in-sample, no broker friction)."""
     if t.get("result") not in ("win", "loss", "breakeven"):
         return None
     return {"f": feature_keys(t.get("direction"), t.get("session"), t.get("pattern"), t.get("zone"), t.get("grade"), t.get("agreement"),
-                              None, None, t.get("style")),
+                              None, None, t.get("style")) + bt_extra(t),
             "r": float(t.get("r", 0.0)), "mfe": float(t["max_r"]) if t.get("max_r") is not None else None,
             "mae": float(t["min_r"]) if t.get("min_r") is not None else None,
             "hrs": (t["bars_held"] * step_s / 3600.0) if t.get("bars_held") else None, "t": int(t.get("entry_ts") or 0),
@@ -259,7 +292,9 @@ def _score(m: dict, feats: list[str]) -> tuple[float, float, list[dict], int]:
 
 FEAT_TEXT = {"dir": "{v} trades", "sess": "{v} session", "pat": "the {v} trigger", "zone": "entries from a {v} zone",
              "grade": "grade {v}", "agree": "agreement {v}%", "trend": "{v}-trend trades", "vol": "{v} volatility", "style": "{v} style",
-             "chk": "when '{v}' passes"}
+             "chk": "when '{v}' passes", "reg": "a {v} market", "h4": "{v} the 4H direction", "h1": "{v} the 1H direction", "stop": "a {v} stop",
+             "atr": "{v} candle size", "adx": "{v} trend strength (ADX)", "rr": "reward {v} R", "dow": "{v} days", "pair": "{v}", "amd": "AMD: {v}",
+             "smc": "smart-money: {v}"}
 
 
 def feat_text(key: str) -> str:

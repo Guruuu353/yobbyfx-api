@@ -21,6 +21,7 @@ The stored candle history (see candle_store) means the test can now run over mon
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
@@ -171,6 +172,17 @@ class _Levels:
                       {"key": "PWL", "label": "PWL", "price": float(self.w_lo[kw]), "kind": "weekly"}]
             self._k, self._v = (kd, kw), v
         return self._v
+
+
+def _setup_feat(be, i, ts, up, h4, h1, risk, symbol) -> dict:
+    """What the market looked like when the trade was taken (for the Edge Finder / brain: which conditions separate winners from losers)."""
+    from . import regime as _rg
+    info = _rg.classify(be, i)
+    d = 1 if up else -1
+    a = float(be.atr[i]) or 1e-9
+    dt = datetime.fromtimestamp(ts, timezone.utc)
+    return {"dow": dt.weekday(), "hour": dt.hour, "reg": info["regime"], "er": info["er"], "adx": info["adx"], "atr_ratio": info["atr_ratio"],
+            "with_h4": bool(h4.trend == d), "with_h1": bool(h1.trend == d), "risk_atr": round(risk / a, 2), "pair": symbol}
 
 
 def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_reward: float = 2.0,
@@ -366,7 +378,8 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                 "smc": ({k: (bool(v) if k in ("fresh", "disp", "htf", "idm", "breaker") else v) for k, v in res["smc"].items() if k != "zone_touches"}
                         if res.get("smc") else None),
                 "confirmations": res.get("confirmations"), "headline": res.get("headline"), "reentry": is_re, "limit": limited,
-                "regime": reg_i if auto_regime else None}
+                "regime": reg_i if auto_regime else None,
+                "feat": _setup_feat(be, i, int(ts_arr[i]), up, h4, h1, risk, symbol)}
         if open_ts:
             ok, _why = can_open([{"direction": t["direction"], "entry": t["entry"], "sl": t["sl"]} for t in open_ts],
                                 {"direction": direction, "entry": entry, "sl": sl}, max_open=max_open)
@@ -401,6 +414,10 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
             cand["bars_held"] = int((cand["exit_ts"] - int(ts_arr[start_i])) // step) + 1
         else:
             cand["r"] = 0.0
+        if cand["result"] == "loss" and cand.get("exit_kind") == "stop":
+            j0 = int(np.searchsorted(ts_arr, int(cand["exit_ts"]), side="right"))
+            w_h, w_l = h_arr[j0:j0 + 16], l_arr[j0:j0 + 16]
+            cand["hunted"] = bool(len(w_h) and ((w_h.max() >= tp) if up else (w_l.min() <= tp)))   # reporting only: the move we wanted came right after the stop-out
         if cand["result"] == "loss":
             last_loss[direction] = max(last_loss.get(direction, 0), int(cand["exit_ts"]))
             if reentry_now and not is_re and cand.get("exit_kind") == "stop":      # only a real stop-out (a possible raid) earns a second look

@@ -534,6 +534,33 @@ def smc_facts(h4: "H4Ctx", h1: "H1Ctx", be: Bars, i: int, d: int, z: dict, tap_i
             "kz": _kill_zone(t + cfg.entry_seconds), "zone_touches": z.get("touches", 0)}
 
 
+def next_target(h4, h1, levels, price: float, trade_dir: str, bias_dir: int, atr1: float) -> dict | None:
+    """The nearest key level price is heading for, in the direction of the trade (or, with no trade, of the higher-timeframe bias):
+    daily / weekly levels, unbroken 4H / 1H opposite zones, and liquidity pools. Shown highlighted on the chart ('where is it going')."""
+    d = 1 if trade_dir == "BUY" else -1 if trade_dir == "SELL" else (1 if bias_dir == BULL else -1 if bias_dir == BEAR else 0)
+    if d == 0 or not price:
+        return None
+    cands = []
+    for lv in levels or []:
+        if lv.get("kind") in ("daily", "weekly", "monthly", "session") and (lv["price"] - price) * d > 0:
+            cands.append((lv["label"], float(lv["price"]), "level"))
+    for tag, ctx in (("4H", h4), ("1H", h1)):
+        for z in ctx.zones:
+            if z["state"] == "broken":
+                continue
+            if d == 1 and z["type"] == "supply" and z["bottom"] > price:
+                cands.append((f"{tag} supply", float(z["bottom"]), "zone"))
+            if d == -1 and z["type"] == "demand" and z["top"] < price:
+                cands.append((f"{tag} demand", float(z["top"]), "zone"))
+        for p_ in ctx.pools:
+            if (p_["price"] - price) * d > 0 and p_["type"] in (("EQH", "BSL") if d == 1 else ("EQL", "SSL")):
+                cands.append((f"{tag} {p_['type']} liquidity", float(p_["price"]), "liquidity"))
+    if not cands:
+        return None
+    label, lvl, kind = min(cands, key=lambda c: abs(c[1] - price))
+    return {"label": label, "price": lvl, "kind": kind, "direction": "BUY" if d == 1 else "SELL", "dist_atr": round(abs(lvl - price) / atr1, 2) if atr1 else None}
+
+
 def evaluate_entry(h4: H4Ctx, h1: H1Ctx, be: Bars, i: int, cfg: Cfg, sess_ok: bool, market_ok: bool = True,
                    levels: list | None = None, fast: bool = False) -> dict:
     """Evaluate the whole rule-set on closed entry-TF candle `i` (uses data <= i only)."""
@@ -1433,6 +1460,8 @@ def build_signal(df4: pd.DataFrame, df1: pd.DataFrame, df_entry: pd.DataFrame, c
         sig["outlook"] = None
 
     analysis = {
+        "price": price,
+        "next_target": next_target(h4, h1, levels, price, sig["direction"], h4.trend or h1.trend, float(h1.b.atr[-1]) if h1.b.n else 0.0),
         "4h": tf_json(h4, price, "4h"),
         "1h": tf_json(h1, price, "1h"),
         "entry": {

@@ -203,3 +203,113 @@ def monitor(symbol: str, days: int = 60, db: Session = Depends(get_db), user: mo
             "expected": exp, "drift": d, "curve": cum[-120:], "strategy_pct": strat_pct, "market_pct": mkt,
             "beats_market": None if mkt is None or not rs else bool(strat_pct > mkt),
             "note": "Live = your finished signals on this pair. Strategy % assumes 1% risked per trade; market % is simply holding the pair over the same days."}
+
+
+# ------------------------------------------------------------------------------------------------------------- Edge Finder
+class EdgeIn(BaseModel):
+    symbols: list[str] = []
+    entry_interval: Literal["5m", "15m", "30m"] = "15m"
+    period: str = "180d"
+
+
+def _edge_row(n: int) -> dict:
+    c = _CTX
+    sym, style = c["jobs"][n]
+    df, df1, nwin = c["data"][sym]
+    from ..data_fetcher import INTERVAL_SECONDS
+    from .. import backtest as bt
+    step = INTERVAL_SECONDS[c["iv"]]
+    kw = {**settings_mod.engine_kwargs(), "precision": "off", "reentry": False, "auto_regime": False}
+    kw.pop("mgmt", None)
+    r = bt.run_backtest(df, c["iv"], 2.5, 60.0, False, sym, df1, 1.0, style=style, max_open=3 if style == "swing" else 2,
+                        spread=round(float(df["Close"].iloc[-1]) * 0.0001, 6), fill="next_open", news_windows=nwin,
+                        mgmt=trades_mod.mgmt_of({"mode": "smart", "early_exit": False}), **{k: v for k, v in kw.items() if k != "mgmt"})
+    return {"symbol": sym, "style": style, "step": step, "trades": r["trades"], "days": r["days"]}
+
+
+def _edge_body(db: Session, user_id: int, body: EdgeIn, progress=None) -> dict:
+    from .. import bridge as bridge_mod
+    from .. import edge, learn
+    from ..data_fetcher import drop_incomplete, get_candles, period_days
+    syms = [s for s in body.symbols if s][:10] or list(bridge_mod.my_pairs(db, user_id) or list(bridge_mod.KNOWN)[:8])[:10]
+    want = period_days(body.period)
+    data, notes, used = {}, [], []
+    for s in syms:
+        try:
+            df = drop_incomplete(get_candles(s, body.entry_interval, body.period, live=False), body.entry_interval)
+            df1 = drop_incomplete(get_candles(s, "1h", live=False), "1h")
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"{s}: {br._err_text(e)}")
+            continue
+        if len(df) and (df.index[-1] - df.index[0]).days > want * 1.05 + 1:
+            df = df[df.index >= df.index[-1] - timedelta(days=want)]
+        if len(df) < 600:
+            notes.append(f"{s}: only {len(df)} candles")
+            continue
+        t0, t1 = int(df.index[0].timestamp()), int(df.index[-1].timestamp())
+        data[s] = (df, df1, news_mod.windows(db, s, t0, t1, level=None))
+        used.append(s)
+    if not used:
+        raise HTTPException(400, "No pair has enough stored candles. " + " ".join(notes))
+    jobs = [(s, st) for s in used for st in ("swing", "scalp")]
+    _CTX.clear()
+    _CTX.update(jobs=jobs, data=data, iv=body.entry_interval)
+    res_rows = br._map_rows(len(jobs), progress, [f"{s} {st}" for s, st in jobs], fn=_edge_row)
+    _CTX.clear()
+    trades_all, rows, per_pair = [], [], {}
+    for rr_ in res_rows:
+        for t in rr_["trades"]:
+            t["pair"] = rr_["symbol"]
+            if t.get("result") in ("win", "loss", "breakeven"):
+                trades_all.append(t)
+                row = learn.row_from_bt(t, rr_["step"], weight=1.0)
+                if row:
+                    rows.append({k: v for k, v in row.items() if k not in ("w", "src")})
+        pp = per_pair.setdefault(rr_["symbol"], {"trades": 0, "net_r": 0.0, "days": rr_["days"]})
+        cl = [t for t in rr_["trades"] if t.get("result") in ("win", "loss", "breakeven")]
+        pp["trades"] += len(cl)
+        pp["net_r"] = round(pp["net_r"] + sum(float(t["r"]) for t in cl), 2)
+    out = {"pairs": [{"symbol": k, **v} for k, v in per_pair.items()], "skipped_pairs": notes, "interval": body.entry_interval, "period": body.period,
+           "n_trades": len(trades_all), "grade": edge.grade_table(trades_all), "hunt": edge.hunt_stats(trades_all),
+           "conditions": edge.condition_table(rows), "walk_forward": edge.walk_forward(rows),
+           "basis": "Loose rules (agreement from 60%, precision off) so there are enough trades to learn from; both swing and scalp; costs included."}
+    db.add(models.LabRun(user_id=user_id, symbol="EDGE", interval=body.entry_interval, recommended="validated" if out["walk_forward"].get("validated") else None,
+                         result_json=json.dumps(out, default=str)))
+    db.commit()
+    return out
+
+
+@router.post("/edge/run")
+def edge_run(body: EdgeIn, user: models.User = Depends(auth.get_current_user)):
+    with _LOCK:
+        now = time.time()
+        if any(j["status"] == "running" for j in _JOBS.values()):
+            raise HTTPException(429, "A lab run is already in progress - wait for it to finish.")
+        jid = uuid.uuid4().hex[:12]
+        job = {"id": jid, "user_id": user.id, "status": "running", "created": now, "progress": {"done": 0, "total": 1, "label": "Loading candles"},
+               "result": None, "error": None}
+        _JOBS[jid] = job
+
+    def progress(done, total, label):
+        job["progress"] = {"done": done, "total": total, "label": label}
+
+    def work():
+        db = SessionLocal()
+        try:
+            job["result"] = _edge_body(db, user.id, body, progress)
+            job["status"] = "done"
+        except HTTPException as e:
+            job["error"], job["status"] = str(e.detail), "error"
+        except Exception as e:  # noqa: BLE001
+            log.exception("edge failed")
+            job["error"], job["status"] = br._err_text(e), "error"
+        finally:
+            db.close()
+    _POOL.submit(work)
+    return {"job_id": jid}
+
+
+@router.get("/edge/last")
+def edge_last(db: Session = Depends(get_db), user: models.User = Depends(auth.get_current_user)):
+    r = _last(db, user.id, "EDGE")
+    return {"result": json.loads(r.result_json), "at": r.created_at.isoformat() + "Z"} if r else {"result": None}
