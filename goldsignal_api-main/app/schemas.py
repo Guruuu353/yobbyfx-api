@@ -152,6 +152,11 @@ class BacktestRequest(BaseModel):
     early_exit: Optional[bool] = None
     reentry: Optional[bool] = None
     auto_regime: Optional[bool] = None     # v14: pick the engine settings per market regime (trend / range / volatile)
+    brain: Optional[bool] = None           # v15: the brain learns as the test runs and skips trades it expects to lose
+    brain_min_r: float = 0.0
+    balance: Optional[float] = None        # v15: simulate an account of this size (money result, drawdown, what to expect)
+    risk_pct: float = 1.0                  # % of the balance risked per trade in that simulation
+    compound: bool = True
     entry_mode: Optional[str] = None  # market | limit (limit = wait for the retest price; see backtest "limit" block)
 
 

@@ -163,12 +163,17 @@ def bt_extra(t: dict) -> list[str]:
     return out
 
 
+def feats_for_bt(t: dict) -> list[str]:
+    """The clues of a backtest trade candidate. Everything here is known at the moment of the signal (no outcome)."""
+    return feature_keys(t.get("direction"), t.get("session"), t.get("pattern"), t.get("zone"), t.get("grade"), t.get("agreement"),
+                        None, None, t.get("style")) + bt_extra(t)
+
+
 def row_from_bt(t: dict, step_s: int, weight: float = 0.5) -> dict | None:
     """A backtest trade -> a training row (weighted below live ones: in-sample, no broker friction)."""
     if t.get("result") not in ("win", "loss", "breakeven"):
         return None
-    return {"f": feature_keys(t.get("direction"), t.get("session"), t.get("pattern"), t.get("zone"), t.get("grade"), t.get("agreement"),
-                              None, None, t.get("style")) + bt_extra(t),
+    return {"f": feats_for_bt(t),
             "r": float(t.get("r", 0.0)), "mfe": float(t["max_r"]) if t.get("max_r") is not None else None,
             "mae": float(t["min_r"]) if t.get("min_r") is not None else None,
             "hrs": (t["bars_held"] * step_s / 3600.0) if t.get("bars_held") else None, "t": int(t.get("entry_ts") or 0),

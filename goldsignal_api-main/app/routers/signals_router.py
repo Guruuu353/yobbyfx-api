@@ -388,6 +388,19 @@ def board_category(status: str | None) -> str:
     return "aside"
 
 
+def model_gate_veto(brain: dict | None, direction: str) -> str:
+    """The app-side model gate (same rule as the MT5 bridge's brain veto): '' = fine, otherwise the reason the signal is not created.
+    A brain that is still learning (fewer than ~30 closed trades) never blocks: it has no evidence either way."""
+    try:
+        ex_ = ((brain or {}).get("sides") or {}).get(direction, {}).get("expect") or {}
+        if ex_.get("ready") and ((ex_.get("exp_r") is not None and ex_["exp_r"] < -0.05) or (ex_.get("p_win") is not None and ex_["p_win"] < 38)):
+            return (f"Model gate: after {ex_.get('n')} closed trades, setups like this worked {ex_.get('p_win')}% of the time "
+                    f"(average {ex_.get('exp_r'):+}R) - no signal created")
+    except Exception:  # noqa: BLE001 - the gate must never break the scan
+        return ""
+    return ""
+
+
 def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interval: str = "15m",
              min_agreement: float = 70, sessions_only: bool = True, rr: float = 2.0, breakeven_at_r: float = 1.0,
              scalp: bool = False, sens: str = "normal", persist: bool = True, background: bool = False,
@@ -400,7 +413,7 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
         persist = track = log_scan = False
     if persist and not with_brain:
         try:
-            with_brain = bridge_mod.wants_brain(db, user.id)       # the MT5 bridge has a minimum brain score set: it needs the read
+            with_brain = bridge_mod.wants_brain(db, user.id) or bool(settings_mod.engine_prefs().get("model_gate"))       # the MT5 bridge has a minimum brain score set: it needs the read
         except Exception:  # noqa: BLE001
             with_brain = False
     raw4 = get_candles(symbol, "4h")
@@ -653,6 +666,10 @@ def run_scan(db: Session, user: models.User, symbol: str = "GC=F", entry_interva
                         models.SignalRecord.closed_at < datetime.fromtimestamp(day0 + 86400, timezone.utc).replace(tzinfo=None)).count()
                     if n_lost >= cfg.daily_stop:
                         ok, why = False, f"daily stop: {n_lost} stop-outs on {symbol} today - done for the day"
+                if ok and settings_mod.engine_prefs().get("model_gate"):      # v15: no signal without the model's say-so
+                    gate_why = model_gate_veto(sig.get("brain"), cand["direction"])
+                    if gate_why:
+                        ok, why = False, gate_why
                 if not ok:
                     skipped.append(why)
                     continue

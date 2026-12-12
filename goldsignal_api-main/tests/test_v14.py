@@ -84,3 +84,33 @@ def test_history_note_says_when_days_are_short():
     p = SimpleNamespace(period="120d", entry_interval="15m")
     assert "only 58 days" in history_note(p, 58.0)
     assert history_note(p, 118.0) is None
+
+
+def test_backtest_brain_learns_without_peeking_and_money_sim_adds_up():
+    os.environ.setdefault("GOLDSIGNAL_DEMO", "1")
+    from app import backtest as bt
+    from app.demo_data import demo_candles
+    df, d1 = demo_candles("EURUSD=X", "5m", 59), demo_candles("EURUSD=X", "1h", 200)
+    kw = dict(style="scalp", max_open=2, spread=0.0001, mgmt=trades.mgmt_of({}), auto_regime=True)
+    base = bt.run_backtest(df, "5m", 2.5, 60, False, "EURUSD=X", d1, 1.0, **kw)
+    r = bt.run_backtest(df, "5m", 2.5, 60, False, "EURUSD=X", d1, 1.0, brain=True, brain_warmup=20, **kw)
+    b = r["brain"]
+    assert b and b["on"] and r["total_trades"] <= base["total_trades"]
+    assert b["vetoed"] == r["skipped"].get("brain", 0)
+    # no peeking: every scored trade only had earlier-finished trades behind it
+    scored = [t for t in r["trades"] if t.get("brain")]
+    first = min((t["entry_ts"] for t in scored), default=None)
+    if first is not None:
+        assert sum(1 for t in r["trades"] if t.get("exit_ts") and t["exit_ts"] <= first and t.get("result") in ("win", "loss", "breakeven")) >= 20
+    m = bt.money_sim(r["trades"], 1000.0, 1.0, compound=False, avg_r=r["avg_r"], per_day=r.get("trades_per_day"), worst_streak=r.get("worst_streak"))
+    cl = [t for t in r["trades"] if t.get("result") in ("win", "loss", "breakeven")]
+    assert abs(m["profit"] - round(sum(10.0 * t["r"] for t in cl), 2)) < 0.1 and m["start"] == 1000.0 and m["trades"] == len(cl)
+
+
+def test_model_gate_blocks_only_a_learned_losing_setup():
+    from app.routers.signals_router import model_gate_veto
+    bad = {"sides": {"BUY": {"expect": {"ready": True, "n": 60, "p_win": 30, "exp_r": -0.3}}}}
+    good = {"sides": {"BUY": {"expect": {"ready": True, "n": 60, "p_win": 52, "exp_r": 0.2}}}}
+    learning = {"sides": {"BUY": {"expect": {"ready": False, "n": 5, "p_win": 20, "exp_r": -0.9}}}}
+    assert model_gate_veto(bad, "BUY") and not model_gate_veto(good, "BUY") and not model_gate_veto(learning, "BUY")
+    assert not model_gate_veto(None, "BUY") and not model_gate_veto(bad, "SELL")

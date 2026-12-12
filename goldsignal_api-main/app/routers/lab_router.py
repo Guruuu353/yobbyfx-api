@@ -43,6 +43,7 @@ CANDIDATES = [
     ("strict", "Everything with strict precision", {**_BASE, "precision": "strict", "rr_mode": "auto", "exit": "smart", "reentry": True}, 0),
     ("both", "Everything, half market + half limit", {**_BASE, "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "entry_mode": "both"}, 0),
     ("autoreg", "AUTO by market (trend / range / volatile each use their own settings)", {**_BASE, "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "auto_regime": True}, 0),
+    ("brain", "AUTO by market + the brain (learns as it goes, skips trades it expects to lose)", {**_BASE, "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "auto_regime": True, "brain": True}, 0),
     ("selective", "Everything + selective quality", {**_BASE, "quality": "selective", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True}, 0),
     ("noamd", "Everything without the AMD rule", {**_BASE, "amd_mode": "off", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True}, 0),
 ]

@@ -21,7 +21,7 @@ DEFAULTS = {"anchor": "ny_close", "server_offset": 3.0, "offsets": {}, "offset_s
             "engine": {"amd": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm",
                        # v13: entry accuracy, dynamic reward, exits, second chance after a stop-hunt
                        "precision": "on", "rr_mode": "auto", "rr_min": 1.5, "rr_max": 5.0,
-                       "exit_mode": "smart", "early_exit": False, "reentry": True, "auto_regime": False}}
+                       "exit_mode": "smart", "early_exit": False, "reentry": True, "auto_regime": False, "model_gate": False}}
 
 
 def _load() -> dict:
@@ -125,7 +125,7 @@ def mgmt() -> dict:
 def set_engine_prefs(amd: str | None = None, quality: str | None = None, daily_stop: int | None = None, smc: str | None = None,
                      precision: str | None = None, rr_mode: str | None = None, rr_min: float | None = None, rr_max: float | None = None,
                      exit_mode: str | None = None, early_exit: bool | None = None, reentry: bool | None = None,
-                     auto_regime: bool | None = None) -> dict:
+                     auto_regime: bool | None = None, model_gate: bool | None = None) -> dict:
     with _lock:
         cur = {**DEFAULTS["engine"], **(_load().get("engine") or {})}
         if precision in ("off", "on", "strict"):
@@ -146,6 +146,8 @@ def set_engine_prefs(amd: str | None = None, quality: str | None = None, daily_s
             cur["reentry"] = bool(reentry)
         if auto_regime is not None:
             cur["auto_regime"] = bool(auto_regime)
+        if model_gate is not None:
+            cur["model_gate"] = bool(model_gate)
         if smc in ("off", "confirm", "strict"):
             cur["smc"] = smc
         if amd in ("off", "confirm", "require"):

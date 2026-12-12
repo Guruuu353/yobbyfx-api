@@ -91,6 +91,7 @@ def _engine(payload) -> dict:
             "entry_mode": g("entry_mode") if g("entry_mode") in ("market", "limit", "both") else "market",
             "reentry": ep["reentry"] if g("reentry") is None else bool(g("reentry")),
             "auto_regime": bool(ep.get("auto_regime", False)) if g("auto_regime") is None else bool(g("auto_regime")),
+            "brain": bool(g("brain")), "brain_min_r": float(g("brain_min_r") or 0.0),
             "mgmt": trades_mod.mgmt_of({"mode": exit_mode, "early_exit": ep["early_exit"] if g("early_exit") is None else g("early_exit")})}
 
 
@@ -116,7 +117,10 @@ def _run_body(payload, db: Session, user_id: int, progress=None) -> schemas.Back
                                     "by_session", "by_direction", "equity_ts", "bars", "from_ts", "to_ts", "htf_source",
                                     "min_agreement_requested", "min_agreement_effective", "breakeven_at_r", "breakevens",
                                     "style", "max_open", "sens", "fill", "spread", "slippage", "skipped", "gate_blocks", "expired",
-                                    "total_cost_r", "trades_per_day", "days", "diagnostics", "auto_regime", "regimes")}
+                                    "total_cost_r", "trades_per_day", "days", "diagnostics", "auto_regime", "regimes", "brain")}
+    if payload.balance and payload.balance > 0:
+        stats["money"] = bt.money_sim(result["trades"], float(payload.balance), float(payload.risk_pct), bool(payload.compound), avg_r=result.get("avg_r"),
+                                      per_day=result.get("trades_per_day"), worst_streak=result.get("worst_streak"))
     stats["history_note"] = history_note(payload, float(result.get("days") or 0))
     stats["news_windows"] = len(nwin)
     stats["news_level"] = payload.news or settings_mod.news_prefs()["filter"]
@@ -182,6 +186,8 @@ COMPARE = [
      {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "strict", "rr_mode": "auto", "exit": "smart", "reentry": True}),
     ("v14_auto", "AUTO by market: trend / range / volatile each use their own settings",
      {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "auto_regime": True}),
+    ("v15_brain", "AUTO by market + the brain (learns as it goes, skips trades it expects to lose)",
+     {"amd_mode": "confirm", "quality": "standard", "daily_stop": 2, "smc": "confirm", "precision": "on", "rr_mode": "auto", "exit": "smart", "reentry": True, "auto_regime": True, "brain": True}),
     ("quick1", "Quick exit: 1R target, no breakeven", {"amd_mode": "off", "quality": "standard", "daily_stop": 2, "rr": 1.0, "be": 0}),
     ("quick15", "Quick exit: 1.5R target, no breakeven", {"amd_mode": "off", "quality": "standard", "daily_stop": 2, "rr": 1.5, "be": 0}),
     ("sel_quick1", "Selective + 1R target", {"amd_mode": "off", "quality": "selective", "daily_stop": 2, "rr": 1.0, "be": 0}),
@@ -189,7 +195,7 @@ COMPARE = [
 ]
 
 
-QUICK_KEYS = ("v12", "v13_filters", "v13_exits", "v13_full", "v13_strict", "v13_both", "v14_auto", "smc_confirm", "safe", "baseline")
+QUICK_KEYS = ("v12", "v13_filters", "v13_exits", "v13_full", "v13_strict", "v13_both", "v14_auto", "v15_brain", "smc_confirm", "safe", "baseline")
 _CTX: dict = {}               # filled before the worker processes are forked, so the candles are shared instead of copied
 
 
@@ -375,6 +381,7 @@ class EngineSettings(BaseModel):
     early_exit: Optional[bool] = None
     reentry: Optional[bool] = None
     auto_regime: Optional[bool] = None
+    model_gate: Optional[bool] = None      # v15: live app signals must pass the brain
 
 
 @eng_router.get("/settings")
@@ -387,7 +394,7 @@ def put_engine(p: EngineSettings, user: models.User = Depends(auth.get_current_u
     from ..routers import signals_router
     signals_router._REPLAY_CACHE.clear()
     return settings_mod.set_engine_prefs(p.amd, p.quality, p.daily_stop, p.smc, p.precision, p.rr_mode, p.rr_min, p.rr_max,
-                                         p.exit_mode, p.early_exit, p.reentry, p.auto_regime)
+                                         p.exit_mode, p.early_exit, p.reentry, p.auto_regime, p.model_gate)
 
 
 @router.get("/longterm")

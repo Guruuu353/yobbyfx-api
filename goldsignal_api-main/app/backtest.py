@@ -190,7 +190,8 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
                  df_1h: pd.DataFrame | None = None, breakeven_at_r: float = 1.0, style: str = "swing",
                  max_open: int = 1, spread: float = 0.0, slippage: float = 0.0, fill: str = "next_open",
                  collect_previews: bool = False, news_windows=(), amd_mode: str = "confirm", quality: str = "standard",
-                 daily_stop: int = 2, smc: str = "confirm", mgmt: dict | None = None, reentry: bool = True, entry_mode: str = "market", auto_regime: bool = False, **cfg_extra) -> dict:
+                 daily_stop: int = 2, smc: str = "confirm", mgmt: dict | None = None, reentry: bool = True, entry_mode: str = "market", auto_regime: bool = False,
+                 brain: bool = False, brain_min_r: float = 0.0, brain_warmup: int = 30, **cfg_extra) -> dict:
     """df_1h: real hourly history used to build the 1H/4H context, exactly like the live engine. Without it the
     1H/4H bars are derived from the entry candles.
     breakeven_at_r: once a trade is this many R in favor, its stop moves to entry (0 disables it).
@@ -245,6 +246,9 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     reclaim_q: list[dict] = []          # stopped-out trades that may get ONE stop-hunt re-entry (reentry.py)
     skipped["reentry"] = 0
     skipped["repeat"] = 0
+    from . import learn as _learn
+    bmodel: dict | None = None                 # v15: the brain learns AS the backtest runs, only from trades that had already finished at each signal
+    b_rows_n, b_veto, b_seen = -1, [], 0
     zone_hist: list[dict] = []          # trades taken so far: direction, entry, sl, zone, ts, result (for trades.repeat_block)
     from .trades import repeat_block as _tr_repeat
     skipped["limit_missed"] = 0
@@ -414,6 +418,21 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
             cand["bars_held"] = int((cand["exit_ts"] - int(ts_arr[start_i])) // step) + 1
         else:
             cand["r"] = 0.0
+        if brain:
+            tsi = int(ts_arr[i])
+            done = [t_ for t_ in trades if t_.get("exit_ts") is not None and t_["exit_ts"] <= tsi and t_.get("result") in ("win", "loss", "breakeven")]
+            if len(done) >= brain_warmup and (bmodel is None or len(done) - b_rows_n >= 5):
+                rows_ = [x for x in (_learn.row_from_bt(t_, step, weight=1.0) for t_ in done) if x]
+                bmodel, b_rows_n = _learn.train(rows_), len(done)
+            if bmodel is not None:
+                ex_ = _learn.expect(bmodel, _learn.feats_for_bt(cand), entry, sl, tp, direction)
+                if ex_.get("ready"):
+                    cand["brain"] = {"p_win": ex_["p_win"], "exp_r": ex_["exp_r"], "n": ex_["n"]}
+                    b_seen += 1
+                    if ex_["exp_r"] < brain_min_r and cand["result"] in ("win", "loss", "breakeven"):
+                        skipped["brain"] = skipped.get("brain", 0) + 1       # the model, trained only on earlier trades, expected this one to lose
+                        b_veto.append({"entry_ts": cand["entry_ts"], "result": cand["result"], "r": cand["r"], "p_win": ex_["p_win"], "exp_r": ex_["exp_r"]})
+                        continue
         if cand["result"] == "loss" and cand.get("exit_kind") == "stop":
             j0 = int(np.searchsorted(ts_arr, int(cand["exit_ts"]), side="right"))
             w_h, w_l = h_arr[j0:j0 + 16], l_arr[j0:j0 + 16]
@@ -450,6 +469,16 @@ def run_backtest(df_entry: pd.DataFrame, entry_interval: str = "15m", risk_rewar
     out["reentries"] = sum(1 for t in trades if t.get("reentry"))
     out["entry_mode"] = entry_mode
     out["auto_regime"] = bool(auto_regime)
+    out["brain"] = None
+    if brain:
+        learned = len([t for t in trades if t.get("result") in ("win", "loss", "breakeven")])
+        out["brain"] = {"on": True, "warmup": brain_warmup, "min_r": brain_min_r, "learned_from": b_rows_n if b_rows_n > 0 else 0, "scored": b_seen,
+                        "vetoed": len(b_veto), "vetoed_wins": sum(1 for v in b_veto if v["result"] == "win"), "vetoed_losses": sum(1 for v in b_veto if v["result"] == "loss"),
+                        "vetoed_net_r": round(sum(v["r"] for v in b_veto), 2),
+                        "taken": learned,
+                        "note": ("Learning only: it never became confident enough to judge a trade (needs about %d finished trades first), so every trade was taken." % brain_warmup) if b_seen == 0 else
+                                ("The brain learns as the test runs, using only trades that had already finished at each signal (no peeking). It skipped %d trades it expected to lose; "
+                                 "those would have made %+.2fR (positive means it skipped winners, negative means it saved you)." % (len(b_veto), sum(v["r"] for v in b_veto)))}
     if auto_regime:
         tot_ = max(1, sum(reg_counts.values()))
         out["regimes"] = {k: {"share_pct": round(100.0 * v / tot_), "trades": sum(1 for t in trades if t.get("regime") == k),
@@ -528,4 +557,45 @@ def run_backtest_split(*args, **kw) -> dict:
     out["split"] = {"market_leg_net_r": round(0.5 * m["net_r"], 2), "limit_leg_net_r": round(0.5 * l["net_r"], 2),
                     "market_only_net_r": m["net_r"], "limit_only_net_r": l["net_r"],
                     "note": "Each leg carries half the risk. Totals are an estimate: the legs are simulated separately."}
+    return out
+
+
+def money_sim(trades: list[dict], balance: float, risk_pct: float, compound: bool = True, avg_r: float | None = None, per_day: float | None = None,
+              worst_streak: int | None = None) -> dict:
+    """What the test would have done to a real account: every closed trade risks `risk_pct` of the balance (of the current balance when compounding,
+    otherwise of the starting one). Adds pnl / balance_after to each trade dict. Lot size is not modelled - this is money at risk per trade."""
+    bal, peak, max_dd, max_dd_pct = float(balance), float(balance), 0.0, 0.0
+    curve, ruined = [round(bal, 2)], False
+    closed = sorted((t for t in trades if t.get("result") in ("win", "loss", "breakeven") and t.get("exit_ts") is not None), key=lambda t: t["exit_ts"])
+    best = worst = 0.0
+    for t in closed:
+        if bal <= 0:
+            ruined = True
+            t["pnl"], t["balance_after"] = 0.0, 0.0
+            continue
+        risk_cash = (bal if compound else float(balance)) * risk_pct / 100.0
+        pnl = risk_cash * float(t.get("r", 0.0))
+        bal = max(0.0, bal + pnl)
+        t["risk_cash"], t["pnl"], t["balance_after"] = round(risk_cash, 2), round(pnl, 2), round(bal, 2)
+        best, worst = max(best, pnl), min(worst, pnl)
+        peak = max(peak, bal)
+        dd = peak - bal
+        if dd > max_dd:
+            max_dd, max_dd_pct = dd, (dd / peak * 100.0 if peak else 0.0)
+        curve.append(round(bal, 2))
+    out = {"start": round(float(balance), 2), "end": round(bal, 2), "profit": round(bal - balance, 2), "return_pct": round((bal / balance - 1) * 100, 2) if balance else 0.0,
+           "risk_pct": risk_pct, "compound": compound, "max_drawdown": round(max_dd, 2), "max_drawdown_pct": round(max_dd_pct, 1),
+           "best_trade": round(best, 2), "worst_trade": round(worst, 2), "first_trade_risk": round(float(balance) * risk_pct / 100.0, 2),
+           "trades": len(closed), "ruined": ruined, "curve": curve}
+    exp = {}
+    if avg_r is not None:
+        exp["per_trade_pct"] = round(avg_r * risk_pct, 3)
+        if per_day:
+            exp["per_month_pct"] = round(avg_r * risk_pct * per_day * 21, 2)
+            exp["trades_per_month"] = round(per_day * 21)
+        if worst_streak:
+            exp["streak_loss_pct"] = round(abs(worst_streak) * risk_pct, 1)
+        exp["note"] = ("Expectation from THIS test only: average R per trade x risk per trade. It is not a forecast - a different period can look very different, "
+                       "and the losing streak shows how deep a bad run went.")
+    out["expect"] = exp
     return out
